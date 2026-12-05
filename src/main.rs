@@ -2544,6 +2544,12 @@ fn startup_choice(selected: Option<Mode>, key: KeyCode) -> StartupChoice {
     }
 }
 
+const STARTUP_WIDE_BODY_ROWS: u16 = 5;
+const STARTUP_STACKED_BODY_ROWS: u16 = 6;
+const STARTUP_BRANCH_LEFT: u16 = 6;
+const STARTUP_BRANCH_GAP: u16 = 3;
+const STARTUP_VERSION: &str = concat!("CatDesk v", env!("CARGO_PKG_VERSION"));
+
 fn draw_mode_select(
     f: &mut Frame,
     theme: &theme::ThemeDef,
@@ -2552,52 +2558,68 @@ fn draw_mode_select(
 ) {
     let palette = theme.palette;
     let area = f.area();
-    let header_height = if area.height < 10 { 0 } else { 3 };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(header_height), Constraint::Min(0)])
-        .split(area);
-    if header_height > 0 {
-        draw_tui_header(
-            f,
-            chunks[0],
-            &palette,
-            language.text(
-                "CatDesk - Turns ChatGPT Web into a coding agent =w=",
-                "CatDesk - 讓 ChatGPT Web 成為程式開發代理 =w=",
-            ),
-        );
-    }
-
+    let modes = startup_mode_labels(language);
+    let widest_mode = modes
+        .iter()
+        .map(|(_, label)| terminal_cell_width(label))
+        .max()
+        .unwrap_or(0);
+    let permission_width = terminal_cell_width(startup_permission_labels(language)[0]);
+    let side_by_side = usize::from(area.width.saturating_sub(2))
+        >= usize::from(STARTUP_BRANCH_LEFT + STARTUP_BRANCH_GAP) + widest_mode + permission_width;
+    let body_rows = if side_by_side {
+        STARTUP_WIDE_BODY_ROWS
+    } else {
+        STARTUP_STACKED_BODY_ROWS
+    };
     let block = Block::default()
-        .title(language.text(" Select mode ", " 選擇模式 "))
+        .title(Line::styled(
+            language.text(" Select mode ", " 選擇模式 "),
+            Style::default()
+                .fg(palette.title_fg)
+                .add_modifier(Modifier::BOLD),
+        ))
         .borders(Borders::ALL)
         .border_type(palette.border_type)
         .border_style(Style::default().fg(palette.border_fg));
-    let inner = block.inner(chunks[1]);
-    f.render_widget(block, chunks[1]);
-    if let Some((mode, elapsed)) = selection {
-        draw_startup_permissions(f, inner, theme, language, mode, elapsed);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let normal = Style::default().fg(palette.primary_fg);
-    let muted = Style::default().fg(palette.muted_fg);
-    let mut lines = Vec::new();
-    if inner.height >= 7 {
-        lines.push(Line::from(""));
+
+    // Keep the choices near the top and the shared footer at the bottom.
+    // A taller terminal adds space between them, not to the choices.
+    let gap = u16::from(inner.height >= 5);
+    let body = Rect {
+        height: (inner.height - 1 - gap).min(body_rows),
+        ..inner
+    };
+    if let Some((mode, elapsed)) = selection {
+        draw_startup_permissions(f, body, theme, language, mode, elapsed, side_by_side);
+    } else {
+        let rows = body.height.min(modes.len() as u16);
+        if rows > 0 {
+            let normal = Style::default().fg(palette.primary_fg);
+            let lines: Vec<_> = modes
+                .into_iter()
+                .enumerate()
+                .map(|(index, (_, label))| Line::styled(format!("  [{}] {label}", index + 1), normal))
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines),
+                Rect::new(body.x, body.bottom() - rows, body.width, rows),
+            );
+        }
     }
-    for (index, (_, label)) in startup_mode_labels(language).into_iter().enumerate() {
-        lines.push(Line::styled(format!("  [{}] {label}", index + 1), normal));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::styled(
-        language.text(
-            "  [s] Settings   [l] Language: English   [q] Quit",
-            "  [s] 設定   [l] 語言：繁體中文   [q] 離開",
-        ),
-        muted,
-    ));
-    f.render_widget(Paragraph::new(lines), inner);
+
+    draw_startup_footer(
+        f,
+        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        &palette,
+        language,
+        selection.is_some(),
+    );
 }
 
 fn startup_mode_labels(language: UiLanguage) -> [(Mode, &'static str); 3] {
@@ -2614,6 +2636,77 @@ fn startup_mode_labels(language: UiLanguage) -> [(Mode, &'static str); 3] {
     ]
 }
 
+fn startup_permission_labels(language: UiLanguage) -> [&'static str; 2] {
+    [
+        language.text("[1] Read & write", "[1] 讀寫"),
+        language.text("[2] Read-only", "[2] 唯讀"),
+    ]
+}
+
+fn draw_startup_footer(
+    f: &mut Frame,
+    area: Rect,
+    palette: &theme::Palette,
+    language: UiLanguage,
+    selecting_permissions: bool,
+) {
+    let shortcuts = [
+        language.text(
+            "[s] Settings   [l] Language: English   [q] Quit",
+            "[s] 設定   [l] 語言：繁體中文   [q] 離開",
+        ),
+        language.text(
+            "[Esc] Back  [s] Settings  [q] Quit",
+            "[Esc] 返回  [s] 設定  [q] 離開",
+        ),
+    ];
+    let compact = [
+        language.text(
+            "[s] Settings [l] Language [q] Quit",
+            "[s] 設定 [l] 語言 [q] 離開",
+        ),
+        language.text(
+            "[Esc] Back [s] Settings [q] Quit",
+            "[Esc] 返回 [s] 設定 [q] 離開",
+        ),
+    ];
+    let keys = ["[s] [l] [q]", "[Esc] [s] [q]"];
+    let step = usize::from(selecting_permissions);
+    let inset = if usize::from(area.width) >= terminal_cell_width(keys[1]) + 4 {
+        2
+    } else {
+        0
+    };
+    let row = Rect::new(area.x + inset, area.y, area.width - 2 * inset, 1);
+    let width = usize::from(row.width);
+    let hints = [shortcuts[step], compact[step]]
+        .into_iter()
+        .find(|hints| terminal_cell_width(hints) <= width)
+        .unwrap_or(keys[step]);
+    let muted = Style::default().fg(palette.muted_fg);
+    f.render_widget(Paragraph::new(Line::styled(hints, muted)), row);
+
+    // Use the longer of both hint strings so the version never appears or
+    // disappears as the user changes steps at the same terminal size.
+    let widest_shortcuts = shortcuts
+        .iter()
+        .map(|hints| terminal_cell_width(hints))
+        .max()
+        .unwrap_or(0);
+    let version_width = terminal_cell_width(STARTUP_VERSION);
+    if width >= widest_shortcuts + 2 + version_width {
+        f.render_widget(
+            Paragraph::new(Line::styled(STARTUP_VERSION, muted)),
+            Rect::new(
+                row.right() - version_width as u16,
+                row.y,
+                version_width as u16,
+                1,
+            ),
+        );
+    }
+}
+
 fn draw_startup_permissions(
     f: &mut Frame,
     area: Rect,
@@ -2621,7 +2714,12 @@ fn draw_startup_permissions(
     language: UiLanguage,
     mode: Mode,
     elapsed: Duration,
+    side_by_side: bool,
 ) {
+    if area.height == 0 {
+        return;
+    }
+
     let palette = theme.palette;
     let bright = Style::default()
         .fg(palette.primary_fg)
@@ -2635,59 +2733,50 @@ fn draw_startup_permissions(
     };
     let mode_label = modes[index].1;
     let index = index as u16;
-    let labels = [
-        language.text("[1] Read & write", "[1] 讀寫"),
-        language.text("[2] Read-only", "[2] 唯讀"),
-    ];
-    let back = language.text(
-        "[Esc] Back  [s] Settings  [q] Quit",
-        "[Esc] 返回  [s] 設定  [q] 離開",
-    );
+    let labels = startup_permission_labels(language);
     let heading = language.text("Permissions", "權限");
-    const LEFT: u16 = 6;
     let mode_width = terminal_cell_width(mode_label) as u16;
-    let marker_column = LEFT + mode_width + 1;
-    let column = marker_column + 2;
+    let marker_column = STARTUP_BRANCH_LEFT + mode_width + 1;
+    let column = STARTUP_BRANCH_LEFT + mode_width + STARTUP_BRANCH_GAP;
     let full_width = terminal_cell_width(labels[0]) as u16;
     let progress = (elapsed.as_secs_f64() / STARTUP_BRANCH_DURATION.as_secs_f64()).clamp(0.0, 1.0);
     let reveal = (f64::from(full_width) * progress).floor() as u16;
-    let compact = area.width < column + full_width || area.height < 8;
+    let compact = !side_by_side || area.height < 5;
 
-    let (left, selected_y, options_x, options_y, show_heading) = if compact {
-        let mode_rows = if area.height >= 5 {
-            3
-        } else {
-            u16::from(area.height >= 3)
+    // End both permission choices at the same row, independently of which
+    // mode is selected. The arrow stays beside that mode.
+    let option_rows = area.height.min(labels.len() as u16);
+    let options_y = area.bottom() - option_rows;
+    let show_heading = !compact || area.height >= 6;
+    let (left, first_y, options_x, mode_rows) = if compact {
+        let mode_rows = match area.height - option_rows {
+            0 => 0,
+            1 | 2 => 1,
+            _ => 3,
         };
-        let heading_rows = u16::from(area.height >= 8);
         (
             area.x,
-            area.y,
+            options_y - mode_rows - u16::from(show_heading),
             area.x,
-            area.y + mode_rows + heading_rows,
-            heading_rows != 0,
+            mode_rows,
         )
     } else {
-        let y = area.y + 1 + index;
-        (area.x + LEFT, y, area.x + column, y + 1, true)
+        (
+            area.x + STARTUP_BRANCH_LEFT,
+            options_y - 1 - index,
+            area.x + column,
+            3,
+        )
     };
-    let footer_y = options_y + labels.len() as u16 + 1;
-
-    let available_mode_rows = if compact {
-        options_y - area.y - u16::from(show_heading)
-    } else {
-        3
-    };
-    if available_mode_rows == 1 {
+    let width = area.right() - left;
+    if mode_rows == 1 {
         f.render_widget(
             Paragraph::new(Line::styled(mode_label, bright)),
-            Rect::new(left, selected_y, area.width, 1),
+            Rect::new(left, first_y, width, 1),
         );
-    } else if available_mode_rows == 3 {
-        let first_y = if compact { area.y } else { area.y + 1 };
+    } else if mode_rows == 3 {
         for (row, (row_mode, label)) in modes.into_iter().enumerate() {
             let style = if mode == row_mode { bright } else { quiet };
-            let width = area.right() - left;
             f.render_widget(
                 Paragraph::new(Line::styled(label, style)),
                 Rect::new(left, first_y + row as u16, width, 1),
@@ -2697,7 +2786,7 @@ fn draw_startup_permissions(
     if reveal > 0 && !compact {
         f.render_widget(
             Paragraph::new(Line::styled("›", quiet)),
-            Rect::new(area.x + marker_column, selected_y, 1, 1),
+            Rect::new(area.x + marker_column, first_y + index, 1, 1),
         );
     }
 
@@ -2711,21 +2800,12 @@ fn draw_startup_permissions(
                 Rect::new(options_x, options_y - 1, visible_width, 1),
             );
         }
-        for (row, label) in labels.into_iter().enumerate() {
-            let y = options_y + row as u16;
-            if y < area.bottom() {
-                f.render_widget(
-                    Paragraph::new(Line::styled(label, bright)),
-                    Rect::new(options_x, y, visible_width, 1),
-                );
-            }
+        for (row, label) in labels.into_iter().take(option_rows as usize).enumerate() {
+            f.render_widget(
+                Paragraph::new(Line::styled(label, bright)),
+                Rect::new(options_x, options_y + row as u16, visible_width, 1),
+            );
         }
-    }
-    if footer_y < area.bottom() {
-        f.render_widget(
-            Paragraph::new(Line::styled(back, quiet)),
-            Rect::new(left, footer_y, area.right() - left, 1),
-        );
     }
 }
 
@@ -3399,9 +3479,11 @@ mod tests {
             .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, None))
             .expect("draw english mode selection");
         let english_text = terminal_buffer_text(&english);
-        assert!(english_text.contains("Select mode"));
+        assert!(english_text.lines().next().unwrap().contains("Select mode"));
         assert!(english_text.contains("Control Computer"));
         assert!(english_text.contains("Language: English"));
+        assert!(!english_text.contains("Turns ChatGPT"));
+        assert_eq!(english_text.matches("CatDesk").count(), 1);
 
         let mut chinese = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
         chinese
@@ -3409,8 +3491,10 @@ mod tests {
             .expect("draw traditional chinese mode selection");
         let chinese_text = terminal_buffer_text(&chinese);
         let chinese_compact = chinese_text.replace(' ', "");
-        assert!(chinese_compact.contains("選擇模式"));
+        assert!(chinese_compact.lines().next().unwrap().contains("選擇模式"));
         assert!(chinese_compact.contains("控制電腦"));
+        assert!(!chinese_text.contains("讓 ChatGPT Web"));
+        assert_eq!(chinese_text.matches("CatDesk").count(), 1);
         assert!(chinese_compact.contains("控制瀏覽器"));
         assert!(chinese_compact.contains("語言：繁體中文"));
         assert!(chinese_compact.contains("離開"));
@@ -3478,9 +3562,10 @@ mod tests {
                 .chars()
                 .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
         );
-        // Ignore the shared frame and header; there is no interior box or branch.
+        // Ignore the top and bottom borders; there is no interior box or branch.
         let rendered = terminal_buffer_text(&terminal);
-        assert!(rendered.lines().skip(4).take(13).all(|line| {
+        let inner_rows = usize::from(terminal.backend().buffer().area.height - 2);
+        assert!(rendered.lines().skip(1).take(inner_rows).all(|line| {
             !line
                 .trim_matches(['│', '┃', '║'])
                 .contains(['─', '│', '┌', '└', '┤'])
@@ -3562,31 +3647,59 @@ mod tests {
     }
 
     #[test]
-    fn startup_frame_stays_in_place_when_permissions_open() {
+    fn startup_frame_fills_the_terminal_and_version_stays_in_place() {
         use super::{Mode, STARTUP_BRANCH_DURATION};
         let theme = super::theme::all()[0];
-        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
-        terminal
-            .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, None))
-            .unwrap();
-        let initial = terminal.backend().buffer().clone();
+        let version = format!("CatDesk v{}", env!("CARGO_PKG_VERSION"));
+        for (width, height) in [(80, 6), (80, 24), (80, 42)] {
+            let bottom = height - 1;
+            let footer_y = bottom - 1;
+            let version_x = width - 3 - terminal_cell_width(&version) as u16;
+            for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| draw_mode_select(frame, &theme, language, None))
+                    .unwrap();
+                let initial = terminal.backend().buffer().clone();
+                let text = terminal_buffer_text(&terminal);
+                let rows: Vec<_> = text.lines().collect();
+                assert!(rows[0].contains(language.text("Select mode", "選擇模式")));
+                assert_ne!(initial[(0, bottom)].symbol(), " ");
+                assert_ne!(initial[(width - 1, bottom)].symbol(), " ");
+                let footer = rows[usize::from(footer_y)];
+                let x = footer.find(&version).unwrap();
+                assert_eq!(terminal_cell_width(&footer[..x]), usize::from(version_x));
+                assert!(footer.contains("[s]"));
+                let version_cell = &initial[(version_x, footer_y)];
+                assert_eq!(version_cell.fg, theme.palette.muted_fg);
+                assert!(!version_cell.modifier.contains(super::Modifier::BOLD));
 
-        for mode in [Mode::Computer, Mode::Browser, Mode::Both] {
-            terminal
-                .draw(|frame| {
-                    draw_mode_select(
-                        frame,
-                        &theme,
-                        UiLanguage::English,
-                        Some((mode, STARTUP_BRANCH_DURATION)),
-                    )
-                })
-                .unwrap();
-            let selected = terminal.backend().buffer();
-            for y in 3..18 {
-                for x in 0..80 {
-                    if y == 3 || y == 17 || x == 0 || x == 79 {
-                        assert_eq!(initial[(x, y)], selected[(x, y)], "frame at {x}, {y}");
+                for mode in [Mode::Computer, Mode::Browser, Mode::Both] {
+                    for elapsed in [
+                        std::time::Duration::ZERO,
+                        STARTUP_BRANCH_DURATION / 2,
+                        STARTUP_BRANCH_DURATION,
+                    ] {
+                        terminal
+                            .draw(|frame| {
+                                draw_mode_select(frame, &theme, language, Some((mode, elapsed)))
+                            })
+                            .unwrap();
+                        let selected = terminal.backend().buffer();
+                        for y in 0..=bottom {
+                            for x in 0..width {
+                                if y == 0 || y == bottom || x == 0 || x == width - 1 {
+                                    assert_eq!(initial[(x, y)], selected[(x, y)], "frame at {x}, {y}");
+                                }
+                            }
+                        }
+                        for x in version_x..width - 1 {
+                            assert_eq!(initial[(x, footer_y)], selected[(x, footer_y)]);
+                        }
+                        let text = terminal_buffer_text(&terminal);
+                        let footer = text.lines().nth(usize::from(footer_y)).unwrap();
+                        assert!(footer.contains("[Esc]"));
+                        assert_eq!(text.matches(&version).count(), 1);
                     }
                 }
             }
@@ -3594,41 +3707,66 @@ mod tests {
     }
 
     #[test]
-    fn startup_shortcuts_have_the_same_gap_on_both_steps() {
+    fn startup_narrow_footer_prioritizes_shortcuts_over_the_version() {
+        use super::{Mode, STARTUP_BRANCH_DURATION};
         let theme = super::theme::all()[0];
-        let modes = [
-            super::Mode::Computer,
-            super::Mode::Browser,
-            super::Mode::Both,
-        ];
-        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
-        for mode in std::iter::once(None).chain(modes.into_iter().map(Some)) {
-            let selection = mode.map(|mode| (mode, super::STARTUP_BRANCH_DURATION));
-            terminal
-                .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, selection))
-                .unwrap();
-            let screen = terminal_buffer_text(&terminal);
-            let lines: Vec<_> = screen.lines().collect();
-            let last_option = if selection.is_some() {
-                "[2] Read-only"
-            } else {
-                "[3] Both"
-            };
-            let option_row = lines
-                .iter()
-                .position(|line| line.contains(last_option))
-                .unwrap();
-            let shortcut_row = lines
-                .iter()
-                .position(|line| line.contains("[s] Settings"))
-                .unwrap();
-            assert_eq!(shortcut_row, option_row + 2, "{screen}");
-            assert!(
-                lines[option_row + 1]
-                    .chars()
-                    .all(|ch| ch.is_whitespace() || matches!(ch, '│' | '┃' | '║')),
-                "{screen}"
-            );
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            for (width, height) in [(40, 12), (24, 8), (20, 6)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                let mut footer_y = None;
+                for mode in [None, Some(Mode::Computer), Some(Mode::Browser), Some(Mode::Both)] {
+                    let selection = mode.map(|mode| (mode, STARTUP_BRANCH_DURATION));
+                    terminal
+                        .draw(|frame| draw_mode_select(frame, &theme, language, selection))
+                        .unwrap();
+                    let screen = terminal_buffer_text(&terminal);
+                    assert!(!screen.contains("CatDesk v"), "{screen}");
+                    let (y, footer) = screen
+                        .lines()
+                        .enumerate()
+                        .find(|(_, line)| line.contains("[s]") && line.contains("[q]"))
+                        .unwrap_or_else(|| panic!("{screen}"));
+                    assert_eq!(*footer_y.get_or_insert(y), y, "{screen}");
+                    if mode.is_some() {
+                        assert!(footer.contains("[Esc]"), "{screen}");
+                        assert!(screen.contains(language.text("[2] Read-only", "[2] 唯讀")));
+                    } else {
+                        assert!(footer.contains("[l]"), "{screen}");
+                        assert!(screen.contains(language.text("[3] Both", "[3] 兩者皆用")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_choices_stay_near_the_top_at_different_heights() {
+        use super::{Mode, STARTUP_BRANCH_DURATION};
+        let theme = super::theme::all()[0];
+        let mut option_y = None;
+        for height in [9, 24, 42] {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            for mode in [None, Some(Mode::Computer), Some(Mode::Browser), Some(Mode::Both)] {
+                let selection = mode.map(|mode| (mode, STARTUP_BRANCH_DURATION));
+                terminal
+                    .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, selection))
+                    .unwrap();
+                let screen = terminal_buffer_text(&terminal);
+                let lines: Vec<_> = screen.lines().collect();
+                let last_option = if mode.is_some() { "[2] Read-only" } else { "[3] Both" };
+                let option_row = lines.iter().position(|line| line.contains(last_option)).unwrap();
+                assert_eq!(*option_y.get_or_insert(option_row), option_row, "{screen}");
+                let shortcut_row = usize::from(height - 2);
+                assert!(lines[shortcut_row].contains("[s] Settings"), "{screen}");
+                let gap = &lines[option_row + 1..shortcut_row];
+                assert_eq!(gap.len(), usize::from(height - 8), "{screen}");
+                assert!(
+                    gap.iter().all(|line| line.chars().all(|ch| {
+                        ch.is_whitespace() || matches!(ch, '│' | '┃' | '║')
+                    })),
+                    "{screen}"
+                );
+            }
         }
     }
 
