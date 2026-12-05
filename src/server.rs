@@ -83,6 +83,7 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Serialize, Deserialize)]
 struct WorkspaceActionCapability {
     session: String,
+    binding_id: String,
     port: u16,
     path: String,
     expires_at: u64,
@@ -104,11 +105,13 @@ fn unix_time_secs() -> u64 {
 fn sign_workspace_action_capability(
     secret: &[u8],
     session: &str,
+    binding_id: &str,
     port: u16,
     path: &str,
 ) -> Option<String> {
     let capability = WorkspaceActionCapability {
         session: session.to_string(),
+        binding_id: binding_id.to_string(),
         port,
         path: path.to_string(),
         expires_at: unix_time_secs().saturating_add(WORKSPACE_ACTION_CAPABILITY_TTL_SECS),
@@ -249,11 +252,17 @@ async fn proxy_workspace_action(
 
     let session = capability.session.clone();
     let registration = match tokio::task::spawn_blocking(move || {
-        workspace_router::bound_registration(&session)
+        workspace_router::bound_session(&session)
     })
     .await
     {
-        Ok(Ok(Some(registration))) if registration.port == port => registration,
+        Ok(Ok(Some(binding)))
+            if binding.registration.port == port
+                && binding.binding_id == capability.binding_id
+                && binding.instruction_completed =>
+        {
+            binding.registration
+        }
         Ok(Ok(_)) => {
             return with_widget_action_cors(Response::builder())
                 .status(StatusCode::FORBIDDEN)
@@ -1044,16 +1053,18 @@ async fn health(State(s): State<ServerState>) -> Json<Value> {
 fn build_workspace_action_url(
     public_action_base_url: Option<&str>,
     action_path: &str,
-    capability: Option<(&[u8], &str, u16)>,
+    capability: Option<(&[u8], &str, &str, u16)>,
 ) -> String {
     let Some(base) = public_action_base_url else {
         return String::new();
     };
     let url = format!("{base}/{action_path}");
-    let Some((secret, session, port)) = capability else {
+    let Some((secret, session, binding_id, port)) = capability else {
         return url;
     };
-    let Some(token) = sign_workspace_action_capability(secret, session, port, action_path) else {
+    let Some(token) =
+        sign_workspace_action_capability(secret, session, binding_id, port, action_path)
+    else {
         return String::new();
     };
     format!("{url}?cap={token}")
@@ -1063,7 +1074,7 @@ fn rewrite_catdesk_instruction_action_urls(
     result: &mut Option<Value>,
     public_base_url: Option<&str>,
     mcp_path: &str,
-    capability: Option<(&[u8], &str, u16)>,
+    capability: Option<(&[u8], &str, &str, u16)>,
 ) {
     let Some(result_obj) = result.as_mut().and_then(Value::as_object_mut) else {
         return;
@@ -2043,12 +2054,13 @@ mod tests {
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         std::fs::create_dir_all(&config_root).expect("create config dir");
 
-        let app = AppState::new_for_test(
+        let mut app = AppState::new_for_test(
             8787,
             workspace_root.to_string_lossy().into_owned(),
             config_path.clone(),
         )
         .expect("create app state");
+        app.tool_mode = ToolMode::MultiTools;
         let app_state = Arc::new(Mutex::new(app));
         let (ui_tx, mut ui_rx) = unbounded_channel();
         let server_state = ServerState {
@@ -2913,6 +2925,7 @@ mod tests {
             config_path.clone(),
         )
         .expect("create app state");
+        app.tool_mode = ToolMode::MultiTools;
         app.sandbox_enabled = false;
         let app_state = Arc::new(Mutex::new(app));
         let (ui_tx, _ui_rx) = unbounded_channel();
@@ -3313,12 +3326,14 @@ mod tests {
         std::fs::create_dir_all(&config_root).expect("create config dir");
         std::fs::write(workspace_root.join("hello.txt"), "hello world\n").expect("write file");
 
-        let app = AppState::new_for_test(
+        let mut app = AppState::new_for_test(
             8787,
             workspace_root.to_string_lossy().into_owned(),
             config_path.clone(),
         )
         .expect("create app state");
+        app.mode = Mode::Both;
+        app.tool_mode = ToolMode::MultiTools;
         let app_state = Arc::new(Mutex::new(app));
         let (ui_tx, _ui_rx) = unbounded_channel();
         let server_state = ServerState {
@@ -3395,28 +3410,34 @@ mod tests {
             .await
             .expect("bind worker");
         let worker_port = worker_listener.local_addr().expect("worker addr").port();
-        let worker_app = mock_worker_health(&worker_workspace).fallback(post(|| async {
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": "route-test",
-                "result": {
-                    "structuredContent": {
-                        "toolName": "catdesk_instruction",
-                        "instructionText": "worker instruction",
-                        "workspaceRoot": "/tmp/worker"
-                    },
-                    "_meta": {
-                        WIDGET_PAYLOAD_META_KEY: {
-                            "agentsPathStateUrl": "",
-                            "binagotchyCards": [{
-                                "folder": "20260925T000000000Z_deadbeef",
-                                "seed": "deadbeef"
-                            }]
+        let worker_app = mock_worker_health(&worker_workspace).fallback(post(
+            |Json(req): Json<Value>| async move {
+                let name = req.pointer("/params/name");
+                let failed = req.get("id").and_then(Value::as_str) == Some("failed-instruction");
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "isError": failed,
+                        "structuredContent": {
+                            "toolName": name,
+                            "instructionText": "worker instruction",
+                            "success": !failed,
+                            "workspaceRoot": "/tmp/worker"
+                        },
+                        "_meta": {
+                            WIDGET_PAYLOAD_META_KEY: {
+                                "agentsPathStateUrl": "",
+                                "binagotchyCards": [{
+                                    "folder": "20260925T000000000Z_deadbeef",
+                                    "seed": "deadbeef"
+                                }]
+                            }
                         }
                     }
-                }
-            }))
-        }));
+                }))
+            },
+        ));
         let worker_task = tokio::spawn(async move {
             axum::serve(worker_listener, worker_app)
                 .await
@@ -3454,21 +3475,22 @@ mod tests {
             "params": {
                 "name": "catdesk_instruction",
                 "arguments": {},
-                "_meta": {"openai/session": "session-worker-test"}
+                "_meta": {
+                    "openai/session": "session-worker-test",
+                    "io.modelcontextprotocol/protocolVersion": mcp::MODERN_MCP_PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
             }
         });
         let body = Bytes::from(request.to_string());
-        let headers = HeaderMap::new();
-
-        let response = route_workspace_tool_call(&server_state, &request, &body, &headers)
-            .await
-            .expect("request should be forwarded");
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = post_mcp(State(server_state.clone()), body).await;
+        let status = response.status();
         let response_body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read forwarded response");
         let response_json: Value =
             serde_json::from_slice(&response_body).expect("parse forwarded response");
+        assert_eq!(status, StatusCode::OK, "{response_json}");
         let expected = format!(
             "https://router.example/{router_slug}/workspace/{worker_port}/agents/path-state"
         );
@@ -3488,6 +3510,41 @@ mod tests {
         )
         .expect("verify agents action capability");
         assert_eq!(verified.session, "session-worker-test");
+
+        for (session, name, id, should_fail) in [
+            ("session-worker-test", "read", "read-a", false),
+            ("session-b", "read", "blocked-b", true),
+            (
+                "session-b",
+                "catdesk_instruction",
+                "failed-instruction",
+                true,
+            ),
+            ("session-b", "read", "still-blocked-b", true),
+            ("session-b", "catdesk_instruction", "instruction-b", false),
+            ("session-b", "read", "read-b", false),
+        ] {
+            let mut request = request.clone();
+            request["id"] = json!(id);
+            request["params"]["name"] = json!(name);
+            request["params"]["_meta"]["openai/session"] = json!(session);
+            let body = Bytes::from(request.to_string());
+            let response = post_mcp(State(server_state.clone()), body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                result["result"]["structuredContent"]["success"].as_bool(),
+                Some(!should_fail),
+                "{id}: {result}"
+            );
+            if matches!(id, "blocked-b" | "still-blocked-b") {
+                assert_eq!(
+                    result["result"]["structuredContent"]["errorCode"],
+                    "CATDESK_INSTRUCTION_REQUIRED"
+                );
+            }
+        }
 
         let card_base =
             format!("https://router.example/{router_slug}/workspace/{worker_port}/binagotchy");
@@ -3692,7 +3749,7 @@ mod tests {
             names.len()
         );
         assert!(
-            workspace_router::bound_registration("discovery-session")
+            workspace_router::bound_session("discovery-session")
                 .unwrap()
                 .is_none()
         );
@@ -3851,10 +3908,13 @@ mod tests {
 
         let bound =
             workspace_router::resolve_session("session-action-test").expect("bind action session");
-        assert_eq!(bound.port, worker_port);
+        assert_eq!(bound.registration.port, worker_port);
+        workspace_router::mark_instruction_completed("session-action-test", &bound.binding_id)
+            .expect("complete action session instruction");
         let capability = sign_workspace_action_capability(
             server_state.workspace_action_secret.as_ref(),
             "session-action-test",
+            &bound.binding_id,
             worker_port,
             "agents/path-state",
         )
@@ -3892,6 +3952,26 @@ mod tests {
         .await;
         assert_eq!(tampered.status(), StatusCode::FORBIDDEN);
 
+        // Rebinding even to the same port must not revive the previous signed URL.
+        workspace_router::register_workspace(&worker_workspace.to_string_lossy(), worker_port)
+            .expect("re-register worker");
+        let rebound =
+            workspace_router::resolve_session("session-action-test").expect("rebind session");
+        assert_ne!(bound.binding_id, rebound.binding_id);
+        assert!(!rebound.instruction_completed);
+        workspace_router::mark_instruction_completed("session-action-test", &rebound.binding_id)
+            .expect("complete rebound instruction");
+        let stale = proxy_workspace_action(
+            State(server_state.clone()),
+            Path((worker_port, "agents/path-state".to_string())),
+            Query(HashMap::from([("cap".to_string(), capability)])),
+            Method::GET,
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+
         let missing = proxy_workspace_action(
             State(server_state),
             Path((worker_port, "agents/path-state".to_string())),
@@ -3914,8 +3994,7 @@ mod tests {
     }
 }
 
-/// Legacy worker catalog discovery, to be removed in favor of the fixed catalog. The tool
-/// list itself must not bind a session: the first tools/call selects a worker.
+/// The connector catalog is fixed; only tools/call binds a session to a worker.
 async fn route_workspace_tool_call(
     s: &ServerState,
     body: &Value,
@@ -3999,7 +4078,7 @@ async fn route_workspace_tool_call(
         Ok(result) => result,
         Err(error) => Err(format!("workspace routing task failed: {error}")),
     };
-    let target = match resolved {
+    let binding = match resolved {
         Ok(target) => target,
         Err(message) => {
             return Some(modern_jsonrpc_error_response(
@@ -4011,8 +4090,47 @@ async fn route_workspace_tool_call(
             ));
         }
     };
+    let target = binding.registration;
     if target.port == local_port {
-        return None;
+        return Some(modern_jsonrpc_error_response(
+            StatusCode::CONFLICT,
+            body.get("id"),
+            -32040,
+            "WorkspaceRoutingError",
+            Some(json!({"message": "A shared router cannot execute workspace tools locally."})),
+        ));
+    }
+    let is_instruction =
+        body.pointer("/params/name").and_then(Value::as_str) == Some("catdesk_instruction");
+    if !is_instruction && !binding.instruction_completed {
+        let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                return Some(modern_jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    body.get("id"),
+                    -32600,
+                    "Invalid request",
+                    Some(json!({"message": err.to_string()})),
+                ));
+            }
+        };
+        let mut response = mcp::catdesk_instruction_required_response_with_show_detail_mode(
+            &req,
+            show_detail_mode,
+        );
+        if let Some(result) = response.result.as_mut() {
+            mcp::decorate_modern_result(method, result);
+        }
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&response).expect("prerequisite JSON"),
+                ))
+                .unwrap(),
+        );
     }
 
     let url = format!("http://127.0.0.1:{}{}", target.port, mcp_path);
@@ -4066,15 +4184,57 @@ async fn route_workspace_tool_call(
     };
 
     if let Ok(mut forwarded_json) = serde_json::from_slice::<Value>(&bytes) {
+        let instruction_succeeded = is_instruction
+            && status.is_success()
+            && forwarded_json.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && forwarded_json.get("id") == body.get("id")
+            && forwarded_json.get("error").is_none()
+            && forwarded_json
+                .pointer("/result/isError")
+                .and_then(Value::as_bool)
+                != Some(true)
+            && forwarded_json
+                .pointer("/result/structuredContent/toolName")
+                .and_then(Value::as_str)
+                == Some("catdesk_instruction")
+            && forwarded_json
+                .pointer("/result/structuredContent/success")
+                .and_then(Value::as_bool)
+                == Some(true);
+        if instruction_succeeded {
+            let session_id = session_id.to_owned();
+            let binding_id = binding.binding_id.clone();
+            let update = tokio::task::spawn_blocking(move || {
+                workspace_router::mark_instruction_completed(&session_id, &binding_id)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            if let Err(message) = update {
+                return Some(modern_jsonrpc_error_response(
+                    StatusCode::CONFLICT,
+                    body.get("id"),
+                    -32040,
+                    "WorkspaceRoutingError",
+                    Some(json!({ "message": message })),
+                ));
+            }
+        }
         let secret_prefix = mcp_path.strip_suffix("/mcp").unwrap_or_default();
         let routed_mcp_path = format!("{secret_prefix}/workspace/{}/mcp", target.port);
         let mut result = forwarded_json.get("result").cloned();
-        rewrite_catdesk_instruction_action_urls(
-            &mut result,
-            router_public_url.as_deref(),
-            &routed_mcp_path,
-            Some((s.workspace_action_secret.as_ref(), session_id, target.port)),
-        );
+        if instruction_succeeded {
+            rewrite_catdesk_instruction_action_urls(
+                &mut result,
+                router_public_url.as_deref(),
+                &routed_mcp_path,
+                Some((
+                    s.workspace_action_secret.as_ref(),
+                    session_id,
+                    binding.binding_id.as_str(),
+                    target.port,
+                )),
+            );
+        }
         if let Some(result) = result
             && let Some(object) = forwarded_json.as_object_mut()
         {

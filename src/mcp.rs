@@ -760,7 +760,7 @@ fn catdesk_instruction_tool_descriptor() -> Value {
     json!({
         "name": "catdesk_instruction",
         "title": "Get usage instructions",
-        "description": "Read CatDesk operating guidance. You must call this tool successfully once after CatDesk starts before calling any other CatDesk tool.",
+        "description": "Read CatDesk operating guidance and the tools available in the selected workspace. Each routed ChatGPT session must call this tool successfully after binding to a workspace before using other CatDesk tools. Outside shared routing, call it successfully once after CatDesk starts.",
         "inputSchema": {
             "type": "object",
             "properties": {}
@@ -913,7 +913,29 @@ async fn handle_tools_list_with_show_detail_mode(
     devtools: &Option<Arc<Mutex<DevtoolsBridge>>>,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
-    let mut tools: Vec<Value> = Vec::new();
+    let browser_tools = if mode.browser_enabled() {
+        match devtools {
+            Some(bridge) => fetch_devtools_tools(bridge).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut tools = worker_tool_descriptors(mode, tool_mode, handoff_enabled, browser_tools);
+    for tool in &mut tools {
+        ensure_local_tool_output_schema(tool);
+        ensure_tool_descriptor_widget_template_with_show_detail_mode(tool, show_detail_mode);
+    }
+    JsonRpcResponse::success(req.id.clone(), json!({ "tools": tools }))
+}
+
+fn worker_tool_descriptors(
+    mode: Mode,
+    tool_mode: ToolMode,
+    handoff_enabled: bool,
+    browser_tools: Option<Vec<Value>>,
+) -> Vec<Value> {
+    let mut tools = Vec::new();
 
     // Computer tools
     if mode.computer_enabled() {
@@ -1137,24 +1159,15 @@ async fn handle_tools_list_with_show_detail_mode(
     }
 
     // Browser tools — get from devtools bridge
-    if mode.browser_enabled() {
-        if let Some(bridge) = devtools {
-            if let Some(dt_tools) = fetch_devtools_tools(bridge).await {
-                if tool_mode.read_only() {
-                    tools.extend(dt_tools.into_iter().filter(tool_is_read_only));
-                } else {
-                    tools.extend(dt_tools);
-                }
-            }
+    if let Some(browser_tools) = browser_tools {
+        if tool_mode.read_only() {
+            tools.extend(browser_tools.into_iter().filter(tool_is_read_only));
+        } else {
+            tools.extend(browser_tools);
         }
     }
 
-    for tool in &mut tools {
-        ensure_local_tool_output_schema(tool);
-        ensure_tool_descriptor_widget_template_with_show_detail_mode(tool, show_detail_mode);
-    }
-
-    JsonRpcResponse::success(req.id.clone(), json!({ "tools": tools }))
+    tools
 }
 
 // ── tools/call ──────────────────────────────────────────────
@@ -1226,8 +1239,10 @@ async fn handle_tools_call_with_show_detail_mode(
                 mode,
                 tool_mode,
                 handoff_enabled,
+                devtools,
                 show_detail_mode,
             )
+            .await
         // Local computer tools
         } else if mode.computer_enabled() {
             if matches!(
@@ -2121,7 +2136,7 @@ fn catdesk_instruction_required_widget_payload(req: &JsonRpcRequest) -> Value {
     Value::Object(payload)
 }
 
-fn catdesk_instruction_required_response_with_show_detail_mode(
+pub(crate) fn catdesk_instruction_required_response_with_show_detail_mode(
     req: &JsonRpcRequest,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
@@ -2343,6 +2358,7 @@ fn catdesk_instruction_text(
     mode: Mode,
     tool_mode: ToolMode,
     handoff_enabled: bool,
+    tools: &[Value],
 ) -> std::io::Result<String> {
     let mut lines: Vec<String> = r#"CatDesk usage instructions
 
@@ -2364,6 +2380,15 @@ Always specify the branch explicitly when using `git push`."#
 
     lines.push(format!(
         "This ChatGPT session is routed to CatDesk workspace `{workspace_root}`. Keep all workspace file and command operations inside this workspace."
+    ));
+
+    let tool_names = tools
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    lines.push(format!(
+        "Available CatDesk tools in this workspace: {}. Do not use CatDesk tools absent from this list.",
+        tool_names.join(", ")
     ));
 
     if mode.computer_enabled() {
@@ -2394,13 +2419,6 @@ Always specify the branch explicitly when using `git push`."#
         }
     }
 
-    if mode.browser_enabled() {
-        lines.push(
-            "For browser tasks, prefer the dedicated browser and DevTools tools exposed by the server."
-                .to_string(),
-        );
-    }
-
     if mode.computer_enabled() && tool_mode.run_command_enabled() {
         lines.push(
             "Use run_command only as a last resort when the available dedicated tools cannot complete the operation, and keep it for short commands that should finish quickly."
@@ -2428,19 +2446,13 @@ Always specify the branch explicitly when using `git push`."#
     Ok(lines.join("\n"))
 }
 
-fn catdesk_instruction_structured(
-    workspace_root: &str,
-    mode: Mode,
-    tool_mode: ToolMode,
-    handoff_enabled: bool,
-) -> std::io::Result<Value> {
-    let instruction_text =
-        catdesk_instruction_text(workspace_root, mode, tool_mode, handoff_enabled)?;
-    Ok(json!({
+fn catdesk_instruction_structured(workspace_root: &str, instruction_text: &str) -> Value {
+    json!({
         "toolName": "catdesk_instruction",
+        "success": true,
         "instructionText": instruction_text,
         "workspaceRoot": workspace_root,
-    }))
+    })
 }
 
 fn catdesk_instruction_widget_payload_with_cards(
@@ -2514,17 +2526,25 @@ fn catdesk_instruction_widget_payload(
     )
 }
 
-fn handle_catdesk_instruction_with_show_detail_mode(
+async fn handle_catdesk_instruction_with_show_detail_mode(
     req: &JsonRpcRequest,
     workspace_root: &str,
     mascot_seed: u64,
     mode: Mode,
     tool_mode: ToolMode,
     handoff_enabled: bool,
+    devtools: &Option<Arc<Mutex<DevtoolsBridge>>>,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {
-    let instruction_text =
-        match catdesk_instruction_text(workspace_root, mode, tool_mode, handoff_enabled) {
+    let browser_tools = match devtools {
+        Some(bridge) if mode.browser_enabled() => instruction_browser_tools(bridge).await,
+        _ => None,
+    };
+    let browser_unverified =
+        mode.browser_enabled() && devtools.is_some() && browser_tools.is_none();
+    let tools = worker_tool_descriptors(mode, tool_mode, handoff_enabled, browser_tools);
+    let mut instruction_text =
+        match catdesk_instruction_text(workspace_root, mode, tool_mode, handoff_enabled, &tools) {
             Ok(value) => value,
             Err(error) => {
                 return tool_error_response(
@@ -2533,16 +2553,12 @@ fn handle_catdesk_instruction_with_show_detail_mode(
                 );
             }
         };
-    let structured =
-        match catdesk_instruction_structured(workspace_root, mode, tool_mode, handoff_enabled) {
-            Ok(value) => value,
-            Err(error) => {
-                return tool_error_response(
-                    req,
-                    format!("Failed to resolve AGENTS.md configuration: {error}"),
-                );
-            }
-        };
+    if browser_unverified {
+        instruction_text.push_str(
+            "\nBrowser tool availability could not be verified. Read these instructions again before using browser tools.",
+        );
+    }
+    let structured = catdesk_instruction_structured(workspace_root, &instruction_text);
     let mut response = tool_success_response_with_structured(req, instruction_text, structured);
     if show_detail_mode == ShowDetailMode::Disable {
         return response;
@@ -3507,15 +3523,29 @@ fn tool_is_read_only(tool: &Value) -> bool {
         .unwrap_or(false)
 }
 
+async fn instruction_browser_tools(bridge: &Arc<Mutex<DevtoolsBridge>>) -> Option<Vec<Value>> {
+    // Leave a busy bridge alone and never cancel an in-flight stdio request.
+    let mut bridge = bridge.clone().try_lock_owned().ok()?;
+    let request = tokio::spawn(async move { fetch_devtools_tools_locked(&mut bridge).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), request)
+        .await
+        .ok()?
+        .ok()?
+}
+
 async fn fetch_devtools_tools(bridge: &Arc<Mutex<DevtoolsBridge>>) -> Option<Vec<Value>> {
+    let mut bridge = bridge.lock().await;
+    fetch_devtools_tools_locked(&mut bridge).await
+}
+
+async fn fetch_devtools_tools_locked(bridge: &mut DevtoolsBridge) -> Option<Vec<Value>> {
     let list_req = json!({
         "jsonrpc": "2.0",
         "id": "dt-tools-list",
         "method": "tools/list",
         "params": {}
     });
-    let mut b = bridge.lock().await;
-    let resp = b.request(&list_req).await.ok()?;
+    let resp = bridge.request(&list_req).await.ok()?;
     let dt_tools = resp
         .get("result")
         .and_then(|r| r.get("tools"))
@@ -5876,9 +5906,14 @@ mod tests {
             handoff::handoff_search_prefix(&workspace_root_str).expect("handoff search prefix");
         let filename = handoff::handoff_filename(&workspace_root_str).expect("handoff filename");
 
-        let instruction =
-            catdesk_instruction_text(&workspace_root_str, Mode::Both, ToolMode::MultiTools, true)
-                .expect("build instruction");
+        let instruction = catdesk_instruction_text(
+            &workspace_root_str,
+            Mode::Both,
+            ToolMode::MultiTools,
+            true,
+            &[],
+        )
+        .expect("build instruction");
         assert!(instruction.contains("files.search"));
         assert!(instruction.contains("persistent ChatGPT Library"));
         assert!(instruction.contains(&search_prefix));
@@ -5897,9 +5932,14 @@ mod tests {
 
     #[test]
     fn catdesk_instruction_omits_library_guidance_when_handoff_is_disabled() {
-        let instruction =
-            catdesk_instruction_text("/tmp/workspace", Mode::Both, ToolMode::MultiTools, false)
-                .expect("build instruction");
+        let instruction = catdesk_instruction_text(
+            "/tmp/workspace",
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &[],
+        )
+        .expect("build instruction");
         assert!(!instruction.contains("persistent ChatGPT Library"));
         assert!(!instruction.contains("Library Search must be enabled"));
         assert!(!instruction.contains("use create_handoff"));
@@ -5907,9 +5947,14 @@ mod tests {
 
     #[test]
     fn catdesk_instruction_tells_agents_not_to_write_catdesk_trailers() {
-        let instruction =
-            catdesk_instruction_text("/tmp/workspace", Mode::Both, ToolMode::MultiTools, false)
-                .expect("build instruction");
+        let instruction = catdesk_instruction_text(
+            "/tmp/workspace",
+            Mode::Both,
+            ToolMode::MultiTools,
+            false,
+            &[],
+        )
+        .expect("build instruction");
         assert!(instruction.contains("Do not manually add CatDesk co-author attribution"));
         assert!(instruction.contains("CatDesk manages that automatically"));
     }
@@ -6444,8 +6489,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(workspace_root);
     }
 
-    #[test]
-    fn catdesk_instruction_disable_skips_dedicated_widget_payload() {
+    #[tokio::test]
+    async fn catdesk_instruction_disable_skips_dedicated_widget_payload() {
         let workspace_root = std::env::temp_dir().join(format!(
             "catdesk-mcp-instruction-disable-{}",
             Uuid::new_v4()
@@ -6459,12 +6504,26 @@ mod tests {
             &workspace_root_str,
             1,
             Mode::Both,
-            ToolMode::MultiTools,
-            true,
+            ToolMode::ReadOnly,
+            false,
+            &None,
             ShowDetailMode::Disable,
-        );
+        )
+        .await;
 
-        assert!(result_text(&response).contains("CatDesk usage instructions"));
+        let instruction = result_text(&response);
+        assert!(instruction.contains("CatDesk usage instructions"));
+        assert!(instruction.contains(
+            "Available CatDesk tools in this workspace: catdesk_instruction, read, search."
+        ));
+        assert_eq!(
+            response
+                .result
+                .as_ref()
+                .and_then(|result| result.pointer("/structuredContent/success"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
         assert!(
             response
                 .result
@@ -7480,13 +7539,7 @@ hello world"
 
     #[test]
     fn catdesk_instruction_puts_binagotchy_cards_in_meta_only() {
-        let structured = catdesk_instruction_structured(
-            "/tmp/workspace",
-            Mode::Both,
-            ToolMode::MultiTools,
-            true,
-        )
-        .expect("structured payload");
+        let structured = catdesk_instruction_structured("/tmp/workspace", "Usage instructions");
         let widget_payload = catdesk_instruction_widget_payload_with_cards(
             "/tmp/workspace",
             1,

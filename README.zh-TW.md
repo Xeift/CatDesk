@@ -122,7 +122,7 @@ ChatGPT Web + CatDesk
    catdesk
    ```
 
-   選擇 `Control Computer`、`Control Browser` 或 `Both`。
+   先選 `[1] 控制電腦`、`[2] 控制瀏覽器` 或 `[3] 兩者皆用`，再選 `[1] 讀寫` 或 `[2] 唯讀`。第二個畫面可按 Esc 返回。兩步都沒有預設值，也不會記住上次選擇，每次啟動都要選。`s` 開啟其他設定，不在裡面選工具權限。
 
    第一次啟動時，請到 [ngrok dashboard](https://dashboard.ngrok.com/get-started/setup) 取得 **ngrok authtoken** 和 **static domain** 並輸入。CatDesk 會儲存設定，下次直接沿用。
 
@@ -205,9 +205,9 @@ catdesk
 
 新的前景 CatDesk 同樣作為工作區 Worker，使用 `3201`–`3299` 中的可用連接埠，不再建立第二條 ngrok 隧道或 connector。
 
-CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對話識別碼；Router 的 `tools/list` 不需要 Session ID，也不查詢正在執行的 Worker；首次探索時會啟動 `chrome-devtools-mcp`，取得實際瀏覽器工具 schema，並於 Router 程序內快取成功的探索結果，連同 CatDesk 電腦工具一起公開。若探索失敗，會回傳 `DevToolsDiscoveryUnavailable`，下次呼叫 `tools/list` 時可以重新嘗試。若目前只有一個 live workspace，新 Session 會直接綁定該 Workspace，而且同一個 Workspace 可以同時服務多個 Session；若同時有多個 live workspace，CatDesk 會暫停第一次工具呼叫，並在 TUI 要求使用者選擇要綁定的 Workspace。後續工具呼叫會維持在選定的 Workspace，不會自動遷移 Session。如果綁定的 Worker 不支援某項工具，就由該 Worker 回傳錯誤。CatDesk 會把本機 workspace/session 對應關係存在 `~/.catdesk/workspace_id.toml`。
+CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對話識別碼；Router 的 `tools/list` 不需要 Session ID，也不查詢正在執行的 Worker；首次探索時會啟動 `chrome-devtools-mcp`，取得實際瀏覽器工具 schema，並於 Router 程序內快取成功的探索結果，連同 CatDesk 電腦工具一起公開。若探索失敗，會回傳 `DevToolsDiscoveryUnavailable`，下次呼叫 `tools/list` 時可以重新嘗試。若目前只有一個 live workspace，新 Session 會直接綁定該 Workspace，而且同一個 Workspace 可以同時服務多個 Session；若同時有多個 live workspace，CatDesk 會暫停第一次工具呼叫，並在 TUI 要求使用者選擇要綁定的 Workspace。綁定後，每個 Session 都必須先成功呼叫 `catdesk_instruction`，才能使用其他工具。選到的 Worker 會回傳該 Workspace 啟用的工具名稱，Connector 的全域 `tools/list` 維持不變。重新綁定時，Session 必須重新讀取說明。後續工具呼叫會維持在選定的 Workspace，不會自動遷移 Session。如果綁定的 Worker 不支援某項工具，就由該 Worker 回傳錯誤。CatDesk 會把本機 workspace/session 對應關係存在 `~/.catdesk/workspace_id.toml`。
 
-因此 Project A 與 Project B 仍各自保有 CatDesk 原本的 workspace path guard，但只需要一個公開 connector。重新啟動某個 Workspace 裡的 CatDesk 會清除該 Workspace 原有的 Session 綁定，這些對話會在下一次工具呼叫時重新決定 Workspace。獨立的背景 Router（連接埠 `3200`）會在還有 Worker 註冊時持續運作；隧道中斷時 Worker 會嘗試恢復 Router。當其他 CatDesk 工作區仍在執行時，不能修改 MCP slug 或 ngrok domain；請先退出其他工作區，再於啟動服務前修改連接器設定。已執行的 Worker 會保留啟動時的模式及瀏覽器能力；修改共用模式設定後，須重新啟動 Worker 才能套用。
+因此 Project A 與 Project B 仍各自保有 CatDesk 原本的 workspace path guard，但只需要一個公開 connector。重新啟動某個 Workspace 裡的 CatDesk 會清除該 Workspace 原有的 Session 綁定，這些對話會在下一次工具呼叫時重新決定 Workspace。獨立的背景 Router（連接埠 `3200`）會在還有 Worker 註冊時持續運作；隧道中斷時 Worker 會嘗試恢復 Router。當其他 CatDesk 工作區仍在執行時，不能修改 MCP slug 或 ngrok domain；請先退出其他工作區，再於啟動服務前修改連接器設定。Connector 和其他全域偏好仍共用 `~/.catdesk/config.toml`。控制範圍和工具權限不會儲存；每個 Worker 維持本次啟動所選的模式。
 
 # 技術架構
 
@@ -225,7 +225,7 @@ CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對�
 
 # 工具
 
-CatDesk 有兩種本機工具模式：`multi-tools` 預設有 10 個工具（開啟 Library handoff 後是 11 個）；`read-only` 預設有 3 個（開啟後是 4 個）。
+「讀寫」提供 10 個本機工具（開啟 Library handoff 後是 11 個），「唯讀」提供 3 個（開啟後是 4 個）。
 
 `multi-tools` 模式提供以下工具：
 

@@ -436,8 +436,8 @@ fn localize_runtime_value(value: &str) -> String {
         "Computer" => "電腦".into(),
         "Browser" => "瀏覽器".into(),
         "Both" => "兩者".into(),
-        "multi-tools" => "多工具".into(),
-        "read-only" => "唯讀".into(),
+        "Read & write" => "讀寫".into(),
+        "Read-only" => "唯讀".into(),
         "Disable" => "停用".into(),
         "Expanded" => "展開".into(),
         "Collapsed" => "收合".into(),
@@ -2055,46 +2055,47 @@ async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     state: SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Draw mode selection screen
+    let mut selection = None;
     loop {
-        let (current_theme, current_tool_mode, current_ui_language) = {
+        let (theme, language) = {
             let app = state.lock().await;
-            (app.current_theme(), app.tool_mode, app.ui_language)
+            (app.current_theme(), app.ui_language)
         };
-        terminal
-            .draw(|f| draw_mode_select(f, current_theme, current_tool_mode, current_ui_language))?;
+        let branch = selection.map(|(mode, started): (Mode, Instant)| (mode, started.elapsed()));
+        terminal.draw(|f| draw_mode_select(f, theme, language, branch))?;
+        let poll = if branch.is_some_and(|(_, elapsed)| elapsed < STARTUP_BRANCH_DURATION) {
+            Duration::from_millis(16)
+        } else {
+            UI_POLL_INTERVAL
+        };
 
-        if event::poll(UI_POLL_INTERVAL)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                let mode = match key.code {
-                    KeyCode::Char('1') => Mode::Computer,
-                    KeyCode::Char('2') => Mode::Browser,
-                    KeyCode::Char('3') => Mode::Both,
-                    KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char('l') | KeyCode::Char('L') => {
-                        let mut app = state.lock().await;
-                        app.ui_language = app.ui_language.toggled();
-                        let language = app.ui_language.label();
-                        app.log("INFO", format!("UI language: {language}"));
-                        app.persist_state_with_log();
-                        continue;
-                    }
-                    KeyCode::Char('s') => {
-                        run_settings(terminal, state.clone()).await?;
-                        continue;
-                    }
-                    _ => continue,
-                };
-                {
+        if event::poll(poll)?
+            && let Event::Key(key) = event::read()?
+        {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match startup_choice(selection.map(|(mode, _)| mode), key.code) {
+                StartupChoice::Select(mode) => selection = Some((mode, Instant::now())),
+                StartupChoice::Back => selection = None,
+                StartupChoice::Start(mode, tool_mode) => {
                     let mut app = state.lock().await;
                     app.mode = mode;
+                    app.tool_mode = tool_mode;
                     app.log("INFO", format!("Mode: {}", mode.label()));
+                    app.log("INFO", format!("Tool mode: {}", tool_mode.label()));
+                    break;
+                }
+                StartupChoice::Quit => return Ok(()),
+                StartupChoice::Settings => run_settings(terminal, state.clone()).await?,
+                StartupChoice::Language => {
+                    let mut app = state.lock().await;
+                    app.ui_language = app.ui_language.toggled();
+                    let language = app.ui_language.label();
+                    app.log("INFO", format!("UI language: {language}"));
                     app.persist_state_with_log();
                 }
-                break;
+                StartupChoice::Ignore => {}
             }
         }
     }
@@ -2151,14 +2152,9 @@ async fn run_chatgpt_connector_refresh_notice(
             }
         }
 
-        let (current_theme, current_tool_mode, current_ui_language, mcp_url) = {
+        let (current_theme, current_ui_language, mcp_url) = {
             let app = state.lock().await;
-            (
-                app.current_theme(),
-                app.tool_mode,
-                app.ui_language,
-                app.public_mcp_url(),
-            )
+            (app.current_theme(), app.ui_language, app.public_mcp_url())
         };
         let reveal_remaining = mcp_url_revealed_until
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
@@ -2171,7 +2167,7 @@ async fn run_chatgpt_connector_refresh_notice(
             .map(|(message, position, _)| (*message, *position));
         let mut mcp_url_click_area = Rect::default();
         terminal.draw(|f| {
-            draw_mode_select(f, current_theme, current_tool_mode, current_ui_language);
+            draw_mode_select(f, current_theme, current_ui_language, None);
             mcp_url_click_area = chatgpt_connector_refresh_mcp_url_area(f.area());
             draw_chatgpt_connector_refresh_notice(
                 f,
@@ -2521,170 +2517,216 @@ fn draw_tui_header(f: &mut Frame, area: Rect, palette: &theme::Palette, title: &
     );
 }
 
+const STARTUP_BRANCH_DURATION: Duration = Duration::from_millis(200);
+
+enum StartupChoice {
+    Select(Mode),
+    Back,
+    Start(Mode, ToolMode),
+    Quit,
+    Settings,
+    Language,
+    Ignore,
+}
+
+fn startup_choice(selected: Option<Mode>, key: KeyCode) -> StartupChoice {
+    match (selected, key) {
+        (_, KeyCode::Char('q')) => StartupChoice::Quit,
+        (_, KeyCode::Char('s')) => StartupChoice::Settings,
+        (_, KeyCode::Char('l' | 'L')) => StartupChoice::Language,
+        (None, KeyCode::Char('1')) => StartupChoice::Select(Mode::Computer),
+        (None, KeyCode::Char('2')) => StartupChoice::Select(Mode::Browser),
+        (None, KeyCode::Char('3')) => StartupChoice::Select(Mode::Both),
+        (Some(mode), KeyCode::Char('1')) => StartupChoice::Start(mode, ToolMode::MultiTools),
+        (Some(mode), KeyCode::Char('2')) => StartupChoice::Start(mode, ToolMode::ReadOnly),
+        (Some(_), KeyCode::Esc) => StartupChoice::Back,
+        _ => StartupChoice::Ignore,
+    }
+}
+
 fn draw_mode_select(
     f: &mut Frame,
     theme: &theme::ThemeDef,
-    tool_mode: ToolMode,
-    ui_language: UiLanguage,
+    language: UiLanguage,
+    selection: Option<(Mode, Duration)>,
 ) {
     let palette = theme.palette;
     let area = f.area();
-    let zh = ui_language.is_traditional_chinese();
-
+    let header_height = if area.height < 10 { 0 } else { 3 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),  // Header
-            Constraint::Length(17), // Mode selection
-            Constraint::Min(0),     // Spacer
-        ])
+        .constraints([Constraint::Length(header_height), Constraint::Min(0)])
         .split(area);
+    if header_height > 0 {
+        draw_tui_header(
+            f,
+            chunks[0],
+            &palette,
+            language.text(
+                "CatDesk - Turns ChatGPT Web into a coding agent =w=",
+                "CatDesk - 讓 ChatGPT Web 成為程式開發代理 =w=",
+            ),
+        );
+    }
 
-    draw_tui_header(
-        f,
-        chunks[0],
-        &palette,
-        if zh {
-            "CatDesk - 讓 ChatGPT Web 成為程式開發代理 =w="
-        } else {
-            "CatDesk - Turns ChatGPT Web into a coding agent =w="
-        },
+    let block = Block::default()
+        .title(language.text(" Select mode ", " 選擇模式 "))
+        .borders(Borders::ALL)
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.border_fg));
+    let inner = block.inner(chunks[1]);
+    f.render_widget(block, chunks[1]);
+    if let Some((mode, elapsed)) = selection {
+        draw_startup_permissions(f, inner, theme, language, mode, elapsed);
+        return;
+    }
+    let normal = Style::default().fg(palette.primary_fg);
+    let muted = Style::default().fg(palette.muted_fg);
+    let mut lines = Vec::new();
+    if inner.height >= 7 {
+        lines.push(Line::from(""));
+    }
+    for (index, (_, label)) in startup_mode_labels(language).into_iter().enumerate() {
+        lines.push(Line::styled(format!("  [{}] {label}", index + 1), normal));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::styled(
+        language.text(
+            "  [s] Settings   [l] Language: English   [q] Quit",
+            "  [s] 設定   [l] 語言：繁體中文   [q] 離開",
+        ),
+        muted,
+    ));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn startup_mode_labels(language: UiLanguage) -> [(Mode, &'static str); 3] {
+    [
+        (
+            Mode::Computer,
+            language.text("Control Computer", "控制電腦"),
+        ),
+        (
+            Mode::Browser,
+            language.text("Control Browser", "控制瀏覽器"),
+        ),
+        (Mode::Both, language.text("Both", "兩者皆用")),
+    ]
+}
+
+fn draw_startup_permissions(
+    f: &mut Frame,
+    area: Rect,
+    theme: &theme::ThemeDef,
+    language: UiLanguage,
+    mode: Mode,
+    elapsed: Duration,
+) {
+    let palette = theme.palette;
+    let bright = Style::default()
+        .fg(palette.primary_fg)
+        .add_modifier(Modifier::BOLD);
+    let quiet = Style::default().fg(palette.muted_fg);
+    let modes = startup_mode_labels(language);
+    let index = match mode {
+        Mode::Computer => 0,
+        Mode::Browser => 1,
+        Mode::Both => 2,
+    };
+    let mode_label = modes[index].1;
+    let index = index as u16;
+    let labels = [
+        language.text("[1] Read & write", "[1] 讀寫"),
+        language.text("[2] Read-only", "[2] 唯讀"),
+    ];
+    let back = language.text(
+        "[Esc] Back  [s] Settings  [q] Quit",
+        "[Esc] 返回  [s] 設定  [q] 離開",
     );
+    let heading = language.text("Permissions", "權限");
+    const LEFT: u16 = 6;
+    let mode_width = terminal_cell_width(mode_label) as u16;
+    let marker_column = LEFT + mode_width + 1;
+    let column = marker_column + 2;
+    let full_width = terminal_cell_width(labels[0]) as u16;
+    let progress = (elapsed.as_secs_f64() / STARTUP_BRANCH_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+    let reveal = (f64::from(full_width) * progress).floor() as u16;
+    let compact = area.width < column + full_width || area.height < 8;
 
-    let settings_detail = if zh {
-        format!(
-            " (主題 {}, 工具模式 {})",
-            theme.label_for(true),
-            tool_mode.label_for(ui_language)
+    let (left, selected_y, options_x, options_y, show_heading) = if compact {
+        let mode_rows = if area.height >= 5 {
+            3
+        } else {
+            u16::from(area.height >= 3)
+        };
+        let heading_rows = u16::from(area.height >= 8);
+        (
+            area.x,
+            area.y,
+            area.x,
+            area.y + mode_rows + heading_rows,
+            heading_rows != 0,
         )
     } else {
-        format!(" (theme {}, tool mode {})", theme.label, tool_mode.label())
+        let y = area.y + 1 + index;
+        (area.x + LEFT, y, area.x + column, y + 1, true)
     };
-    let language_hint = if zh {
-        " (切換至 English)"
+    let footer_y = options_y + labels.len() as u16 + 1;
+
+    let available_mode_rows = if compact {
+        options_y - area.y - u16::from(show_heading)
     } else {
-        " (switch to 繁體中文)"
+        3
     };
+    if available_mode_rows == 1 {
+        f.render_widget(
+            Paragraph::new(Line::styled(mode_label, bright)),
+            Rect::new(left, selected_y, area.width, 1),
+        );
+    } else if available_mode_rows == 3 {
+        let first_y = if compact { area.y } else { area.y + 1 };
+        for (row, (row_mode, label)) in modes.into_iter().enumerate() {
+            let style = if mode == row_mode { bright } else { quiet };
+            let width = area.right() - left;
+            f.render_widget(
+                Paragraph::new(Line::styled(label, style)),
+                Rect::new(left, first_y + row as u16, width, 1),
+            );
+        }
+    }
+    if reveal > 0 && !compact {
+        f.render_widget(
+            Paragraph::new(Line::styled("›", quiet)),
+            Rect::new(area.x + marker_column, selected_y, 1, 1),
+        );
+    }
 
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            if zh {
-                "  選擇模式"
-            } else {
-                "  Select mode"
-            },
-            Style::default()
-                .fg(palette.title_fg)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "  [1] ",
-                Style::default()
-                    .fg(palette.key_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if zh {
-                    "控制電腦   "
-                } else {
-                    "Control Computer   "
-                },
-                Style::default().fg(palette.primary_fg),
-            ),
-            Span::styled(
-                if zh {
-                    "(本機工具)"
-                } else {
-                    "(local tools)"
-                },
-                Style::default().fg(palette.muted_fg),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  [2] ",
-                Style::default()
-                    .fg(palette.key_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if zh {
-                    "控制瀏覽器   "
-                } else {
-                    "Control Browser    "
-                },
-                Style::default().fg(palette.primary_fg),
-            ),
-            Span::styled(
-                "(chrome-devtools-mcp)",
-                Style::default().fg(palette.muted_fg),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  [3] ",
-                Style::default()
-                    .fg(palette.key_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if zh { "兩者皆用" } else { "Both" },
-                Style::default().fg(palette.primary_fg),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  [l] ",
-                Style::default()
-                    .fg(palette.key_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if zh { "語言：" } else { "Language: " },
-                Style::default().fg(palette.primary_fg),
-            ),
-            Span::styled(
-                ui_language.label(),
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(language_hint, Style::default().fg(palette.muted_fg)),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "  [s] ",
-                Style::default()
-                    .fg(palette.key_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if zh { "設定" } else { "Settings" },
-                Style::default().fg(palette.primary_fg),
-            ),
-            Span::styled(settings_detail, Style::default().fg(palette.muted_fg)),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  [q] ", Style::default().fg(palette.danger_fg)),
-            Span::styled(
-                if zh { "離開" } else { "Quit" },
-                Style::default().fg(palette.muted_fg),
-            ),
-        ]),
-    ];
-
-    let select = Paragraph::new(lines).block(
-        Block::default()
-            .title(if zh { " 模式 " } else { " Mode " })
-            .borders(Borders::ALL)
-            .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
-    );
-    f.render_widget(select, chunks[1]);
+    // Narrow the viewport from its right edge. Text never changes its start
+    // column; Paragraph clips at terminal-cell boundaries, including wide glyphs.
+    let visible_width = reveal.min(area.right() - options_x);
+    if visible_width != 0 {
+        if show_heading {
+            f.render_widget(
+                Paragraph::new(Line::styled(heading, quiet)),
+                Rect::new(options_x, options_y - 1, visible_width, 1),
+            );
+        }
+        for (row, label) in labels.into_iter().enumerate() {
+            let y = options_y + row as u16;
+            if y < area.bottom() {
+                f.render_widget(
+                    Paragraph::new(Line::styled(label, bright)),
+                    Rect::new(options_x, y, visible_width, 1),
+                );
+            }
+        }
+    }
+    if footer_y < area.bottom() {
+        f.render_widget(
+            Paragraph::new(Line::styled(back, quiet)),
+            Rect::new(left, footer_y, area.right() - left, 1),
+        );
+    }
 }
 
 async fn run_ngrok_auth_setup(
@@ -2708,18 +2750,10 @@ async fn run_ngrok_auth_setup(
             }
         }
 
-        let (
-            current_theme,
-            current_tool_mode,
-            current_ui_language,
-            current_mode,
-            browsers,
-            selected_browser,
-        ) = {
+        let (current_theme, current_ui_language, current_mode, browsers, selected_browser) = {
             let app = state.lock().await;
             (
                 app.current_theme(),
-                app.tool_mode,
                 app.ui_language,
                 app.mode,
                 app.detected_browsers.clone(),
@@ -2770,7 +2804,7 @@ async fn run_ngrok_auth_setup(
                     current_ui_language,
                 );
             } else {
-                draw_mode_select(f, current_theme, current_tool_mode, current_ui_language);
+                draw_mode_select(f, current_theme, current_ui_language, None);
             }
             draw_ngrok_auth_setup(
                 f,
@@ -2888,18 +2922,10 @@ async fn run_ngrok_domain_setup(
     let mut error_message: Option<String> = None;
 
     loop {
-        let (
-            current_theme,
-            current_tool_mode,
-            current_ui_language,
-            current_mode,
-            browsers,
-            selected_browser,
-        ) = {
+        let (current_theme, current_ui_language, current_mode, browsers, selected_browser) = {
             let app = state.lock().await;
             (
                 app.current_theme(),
-                app.tool_mode,
                 app.ui_language,
                 app.mode,
                 app.detected_browsers.clone(),
@@ -2944,7 +2970,7 @@ async fn run_ngrok_domain_setup(
                     current_ui_language,
                 );
             } else {
-                draw_mode_select(f, current_theme, current_tool_mode, current_ui_language);
+                draw_mode_select(f, current_theme, current_ui_language, None);
             }
             draw_ngrok_domain_setup(
                 f,
@@ -3350,9 +3376,15 @@ mod tests {
         let area = buffer.area;
         (0..area.height)
             .map(|row| {
-                (0..area.width)
-                    .map(|column| buffer[(column, row)].symbol())
-                    .collect::<String>()
+                let mut text = String::new();
+                let mut column = 0;
+                while column < area.width {
+                    let symbol = buffer[(column, row)].symbol();
+                    text.push_str(symbol);
+                    // A real terminal uses the next cell for the wide glyph.
+                    column += super::terminal_cell_width(symbol).max(1) as u16;
+                }
+                text
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -3364,9 +3396,7 @@ mod tests {
 
         let mut english = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
         english
-            .draw(|frame| {
-                draw_mode_select(frame, &theme, ToolMode::MultiTools, UiLanguage::English)
-            })
+            .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, None))
             .expect("draw english mode selection");
         let english_text = terminal_buffer_text(&english);
         assert!(english_text.contains("Select mode"));
@@ -3375,14 +3405,7 @@ mod tests {
 
         let mut chinese = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
         chinese
-            .draw(|frame| {
-                draw_mode_select(
-                    frame,
-                    &theme,
-                    ToolMode::MultiTools,
-                    UiLanguage::TraditionalChinese,
-                )
-            })
+            .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::TraditionalChinese, None))
             .expect("draw traditional chinese mode selection");
         let chinese_text = terminal_buffer_text(&chinese);
         let chinese_compact = chinese_text.replace(' ', "");
@@ -3390,9 +3413,223 @@ mod tests {
         assert!(chinese_compact.contains("控制電腦"));
         assert!(chinese_compact.contains("控制瀏覽器"));
         assert!(chinese_compact.contains("語言：繁體中文"));
-        assert!(chinese_compact.contains("主題簡潔"));
-        assert!(chinese_compact.contains("工具模式多工具"));
         assert!(chinese_compact.contains("離開"));
+    }
+
+    #[test]
+    fn startup_permission_branch_is_explicit_and_animates() {
+        use super::{Mode, STARTUP_BRANCH_DURATION, StartupChoice, startup_choice};
+        use crossterm::event::KeyCode;
+        assert!(matches!(
+            startup_choice(None, KeyCode::Char('2')),
+            StartupChoice::Select(Mode::Browser)
+        ));
+        assert!(matches!(
+            startup_choice(None, KeyCode::Enter),
+            StartupChoice::Ignore
+        ));
+        assert!(matches!(
+            startup_choice(Some(Mode::Browser), KeyCode::Char('1')),
+            StartupChoice::Start(Mode::Browser, ToolMode::MultiTools)
+        ));
+        assert!(matches!(
+            startup_choice(Some(Mode::Both), KeyCode::Char('2')),
+            StartupChoice::Start(Mode::Both, ToolMode::ReadOnly)
+        ));
+        assert!(matches!(
+            startup_choice(Some(Mode::Browser), KeyCode::Esc),
+            StartupChoice::Back
+        ));
+
+        let theme = super::theme::all()[0];
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_mode_select(
+                    frame,
+                    &theme,
+                    UiLanguage::TraditionalChinese,
+                    Some((Mode::Browser, STARTUP_BRANCH_DURATION * 5 / 8)),
+                )
+            })
+            .unwrap();
+        let intermediate = terminal_buffer_text(&terminal).replace(' ', "");
+        assert!(intermediate.contains("控制瀏覽器"));
+        assert!(intermediate.contains("權限"));
+        assert!(intermediate.contains("[1]"));
+        assert!(!intermediate.contains("[1]讀"));
+        assert!(!intermediate.contains("[2]唯"));
+        terminal
+            .draw(|frame| {
+                draw_mode_select(
+                    frame,
+                    &theme,
+                    UiLanguage::TraditionalChinese,
+                    Some((Mode::Browser, STARTUP_BRANCH_DURATION)),
+                )
+            })
+            .unwrap();
+        let complete = terminal_buffer_text(&terminal).replace(' ', "");
+        assert!(complete.contains("[1]讀寫"), "{complete}");
+        assert!(complete.contains("[2]唯讀"), "{complete}");
+        assert!(complete.contains("控制瀏覽器›權限"));
+        assert!(
+            !complete
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
+        );
+        // Ignore the shared frame and header; there is no interior box or branch.
+        let rendered = terminal_buffer_text(&terminal);
+        assert!(rendered.lines().skip(4).take(13).all(|line| {
+            !line
+                .trim_matches(['│', '┃', '║'])
+                .contains(['─', '│', '┌', '└', '┤'])
+        }));
+        assert!(!complete.contains("[2]控制瀏覽器"));
+    }
+
+    #[test]
+    fn permission_branch_keeps_the_selected_row_in_place() {
+        let theme = super::theme::all()[0];
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        let mut row = None;
+        let mut first_prefix = 0;
+        for elapsed in [
+            std::time::Duration::ZERO,
+            super::STARTUP_BRANCH_DURATION / 4,
+            super::STARTUP_BRANCH_DURATION / 2,
+            super::STARTUP_BRANCH_DURATION,
+        ] {
+            terminal
+                .draw(|frame| {
+                    draw_mode_select(
+                        frame,
+                        &theme,
+                        UiLanguage::English,
+                        Some((super::Mode::Computer, elapsed)),
+                    )
+                })
+                .unwrap();
+            let screen = terminal_buffer_text(&terminal);
+            let rows: Vec<_> = screen.lines().collect();
+            let current_row = rows
+                .iter()
+                .position(|line| line.contains("Control Computer"))
+                .unwrap();
+            assert_eq!(*row.get_or_insert(current_row), current_row);
+            for (offset, label) in ["Control Computer", "Control Browser", "Both"]
+                .into_iter()
+                .enumerate()
+            {
+                let line = rows[current_row + offset];
+                assert_eq!(
+                    super::terminal_cell_width(&line[..line.find(label).unwrap()]),
+                    7
+                );
+            }
+            for line in &rows[current_row..=current_row + 2] {
+                assert!(line.chars().skip(1).take(6).all(|cell| cell == ' '));
+            }
+            let buffer = terminal.backend().buffer();
+            assert!(
+                buffer[(7, current_row as u16)]
+                    .modifier
+                    .contains(super::Modifier::BOLD)
+            );
+            for offset in [1, 2] {
+                let cell = &buffer[(7, current_row as u16 + offset)];
+                assert_eq!(cell.fg, theme.palette.muted_fg);
+                assert!(!cell.modifier.contains(super::Modifier::BOLD));
+            }
+            if !elapsed.is_zero() {
+                let heading = rows[current_row];
+                let column = super::terminal_cell_width(&heading[..heading.find('P').unwrap()]);
+                let first = rows[current_row + 1];
+                let second = rows[current_row + 2];
+                let first_start = first.find("[1]").unwrap();
+                let second_start = second.find("[2]").unwrap();
+                assert_eq!(super::terminal_cell_width(&first[..first_start]), column);
+                assert_eq!(super::terminal_cell_width(&second[..second_start]), column);
+                let visible = first[first_start..]
+                    .trim_end_matches(['│', '┃', '║'])
+                    .trim_end();
+                assert!(visible.len() > first_prefix);
+                assert!("[1] Read & write".starts_with(visible));
+                first_prefix = visible.len();
+            }
+        }
+        assert_eq!(first_prefix, "[1] Read & write".len());
+    }
+
+    #[test]
+    fn startup_frame_stays_in_place_when_permissions_open() {
+        use super::{Mode, STARTUP_BRANCH_DURATION};
+        let theme = super::theme::all()[0];
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        terminal
+            .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, None))
+            .unwrap();
+        let initial = terminal.backend().buffer().clone();
+
+        for mode in [Mode::Computer, Mode::Browser, Mode::Both] {
+            terminal
+                .draw(|frame| {
+                    draw_mode_select(
+                        frame,
+                        &theme,
+                        UiLanguage::English,
+                        Some((mode, STARTUP_BRANCH_DURATION)),
+                    )
+                })
+                .unwrap();
+            let selected = terminal.backend().buffer();
+            for y in 3..18 {
+                for x in 0..80 {
+                    if y == 3 || y == 17 || x == 0 || x == 79 {
+                        assert_eq!(initial[(x, y)], selected[(x, y)], "frame at {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_shortcuts_have_the_same_gap_on_both_steps() {
+        let theme = super::theme::all()[0];
+        let modes = [
+            super::Mode::Computer,
+            super::Mode::Browser,
+            super::Mode::Both,
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        for mode in std::iter::once(None).chain(modes.into_iter().map(Some)) {
+            let selection = mode.map(|mode| (mode, super::STARTUP_BRANCH_DURATION));
+            terminal
+                .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, selection))
+                .unwrap();
+            let screen = terminal_buffer_text(&terminal);
+            let lines: Vec<_> = screen.lines().collect();
+            let last_option = if selection.is_some() {
+                "[2] Read-only"
+            } else {
+                "[3] Both"
+            };
+            let option_row = lines
+                .iter()
+                .position(|line| line.contains(last_option))
+                .unwrap();
+            let shortcut_row = lines
+                .iter()
+                .position(|line| line.contains("[s] Settings"))
+                .unwrap();
+            assert_eq!(shortcut_row, option_row + 2, "{screen}");
+            assert!(
+                lines[option_row + 1]
+                    .chars()
+                    .all(|ch| ch.is_whitespace() || matches!(ch, '│' | '┃' | '║')),
+                "{screen}"
+            );
+        }
     }
 
     #[test]
@@ -3404,7 +3641,6 @@ mod tests {
                 draw_settings(
                     frame,
                     &theme,
-                    ToolMode::MultiTools,
                     super::ShowDetailMode::Expanded,
                     super::WidgetCornerStyle::Rounded,
                     UiLanguage::TraditionalChinese,
@@ -3810,7 +4046,7 @@ mod tests {
         for (english, expected) in [
             ("Mode: Both", "模式：兩者"),
             ("Theme changed to neon", "主題已切換為 霓虹"),
-            ("Tool mode: read-only", "工具模式：唯讀"),
+            ("Tool mode: Read-only", "工具模式：唯讀"),
             ("Widget detail mode: Expanded", "Widget 詳細模式：展開"),
             (
                 "Set CatDesk as co-author: enabled",
@@ -4224,7 +4460,6 @@ async fn run_settings(
     state: SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let themes = theme::all();
-    let tool_modes = ToolMode::all();
     let show_detail_modes = ShowDetailMode::all();
     let widget_corner_styles = WidgetCornerStyle::all();
     let mut current_widget_corner_style = load_app_config()
@@ -4236,13 +4471,11 @@ async fn run_settings(
         let app = state.lock().await;
         themes.iter().position(|t| t.id == app.theme).unwrap_or(0)
     };
-    let total_rows =
-        themes.len() + tool_modes.len() + show_detail_modes.len() + widget_corner_styles.len() + 6;
+    let total_rows = themes.len() + show_detail_modes.len() + widget_corner_styles.len() + 6;
 
     loop {
         let (
             current_theme,
-            current_tool_mode,
             current_show_detail_mode,
             current_ui_language,
             usage_totals,
@@ -4255,7 +4488,6 @@ async fn run_settings(
             let app = state.lock().await;
             (
                 app.current_theme(),
-                app.tool_mode,
                 app.show_detail_mode,
                 app.ui_language,
                 app.all_time_usage_totals(),
@@ -4270,7 +4502,6 @@ async fn run_settings(
             draw_settings(
                 f,
                 current_theme,
-                current_tool_mode,
                 current_show_detail_mode,
                 current_widget_corner_style,
                 current_ui_language,
@@ -4309,11 +4540,8 @@ async fn run_settings(
                         confirm_reset_token_billing = false;
                         // Changing the connector identity while other workers
                         // are live would desynchronize their URLs and the router.
-                        let config_identity_row = themes.len()
-                            + tool_modes.len()
-                            + show_detail_modes.len()
-                            + widget_corner_styles.len()
-                            + 4;
+                        let config_identity_row =
+                            themes.len() + show_detail_modes.len() + widget_corner_styles.len() + 4;
                         let connector_change_blocked = if selected_row == config_identity_row
                             || selected_row == config_identity_row + 1
                         {
@@ -4335,19 +4563,10 @@ async fn run_settings(
                                 app.persist_state_with_log();
                             }
                         } else {
-                            let tool_mode_start = themes.len();
-                            let tool_mode_end = tool_mode_start + tool_modes.len();
-                            let detail_mode_start = tool_mode_end;
+                            let detail_mode_start = themes.len();
                             let detail_mode_end = detail_mode_start + show_detail_modes.len();
 
-                            if selected_row < tool_mode_end {
-                                let picked = tool_modes[selected_row - tool_mode_start];
-                                if app.tool_mode != picked {
-                                    app.tool_mode = picked;
-                                    app.log("INFO", format!("Tool mode: {}", picked.label()));
-                                    app.persist_state_with_log();
-                                }
-                            } else if selected_row < detail_mode_end {
+                            if selected_row < detail_mode_end {
                                 let picked = show_detail_modes[selected_row - detail_mode_start];
                                 if app.show_detail_mode != picked {
                                     app.show_detail_mode = picked;
@@ -4491,7 +4710,7 @@ async fn run_settings(
 fn draw_settings(
     f: &mut Frame,
     current_theme: &theme::ThemeDef,
-    current_tool_mode: ToolMode,
+
     current_show_detail_mode: ShowDetailMode,
     current_widget_corner_style: WidgetCornerStyle,
     ui_language: UiLanguage,
@@ -4506,7 +4725,6 @@ fn draw_settings(
     confirm_disable_sandbox: bool,
 ) {
     let themes = theme::all();
-    let tool_modes = ToolMode::all();
     let show_detail_modes = ShowDetailMode::all();
     let widget_corner_styles = WidgetCornerStyle::all();
     let palette = current_theme.palette;
@@ -4574,59 +4792,13 @@ fn draw_settings(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        ui_language.text("  Choose a tool mode", "  選擇工具模式"),
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )]));
-    for (idx, tool_mode) in tool_modes.iter().enumerate() {
-        let row_idx = themes.len() + idx;
-        let selected = row_idx == selected_row;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default()
-                .fg(palette.key_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.primary_fg)
-        };
-        lines.push(Line::from(""));
-        if selected {
-            selected_line_idx = lines.len();
-        }
-        let mut spans = vec![Span::styled(
-            format!(
-                " {} [{}] {}",
-                marker,
-                row_idx + 1,
-                tool_mode.label_for(ui_language)
-            ),
-            name_style,
-        )];
-        if *tool_mode == current_tool_mode {
-            spans.push(Span::styled(
-                ui_language.text("  [current]", "  [目前]"),
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::from(vec![Span::styled(
-            format!("     {}", tool_mode.description_for(ui_language)),
-            Style::default().fg(palette.muted_fg),
-        )]));
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![Span::styled(
         ui_language.text("  Choose a widget detail mode", "  選擇 Widget 詳細程度"),
         Style::default()
             .fg(palette.title_fg)
             .add_modifier(Modifier::BOLD),
     )]));
     for (idx, detail_mode) in show_detail_modes.iter().enumerate() {
-        let row_idx = themes.len() + tool_modes.len() + idx;
+        let row_idx = themes.len() + idx;
         let selected = row_idx == selected_row;
         let marker = if selected { ">" } else { " " };
         let name_style = if selected {
@@ -4664,7 +4836,7 @@ fn draw_settings(
         )]));
     }
 
-    let widget_corner_start = themes.len() + tool_modes.len() + show_detail_modes.len();
+    let widget_corner_start = themes.len() + show_detail_modes.len();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         ui_language.text("  Choose a widget corner style", "  選擇 Widget 邊角樣式"),

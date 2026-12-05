@@ -30,6 +30,13 @@ pub struct WorkspaceRegistration {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSession {
+    pub registration: WorkspaceRegistration,
+    pub binding_id: String,
+    pub instruction_completed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingSessionSelection {
     pub session_id: String,
     pub generation: u64,
@@ -45,13 +52,39 @@ struct PendingSession {
     active_since_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionBinding {
+    workspace: String,
+    id: String,
+    instruction_completed: bool,
+}
+
+impl SessionBinding {
+    fn new(workspace: &str) -> Self {
+        Self {
+            workspace: workspace.to_owned(),
+            id: Uuid::new_v4().to_string(),
+            instruction_completed: false,
+        }
+    }
+
+    fn resolve(&self, registration: WorkspaceRegistration) -> ResolvedSession {
+        ResolvedSession {
+            registration,
+            binding_id: self.id.clone(),
+            instruction_completed: self.instruction_completed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceRegistry {
     #[serde(default)]
     workspaces: Vec<WorkspaceRegistration>,
     #[serde(default)]
-    sessions: BTreeMap<String, String>,
+    session_bindings: BTreeMap<String, SessionBinding>,
     #[serde(default)]
     pending_sessions: Vec<PendingSession>,
     #[serde(default)]
@@ -60,6 +93,18 @@ struct WorkspaceRegistry {
     router_clients: Vec<RouterClient>,
     #[serde(default)]
     worker_port_reservations: Vec<WorkerPortReservation>,
+}
+
+impl WorkspaceRegistry {
+    fn bound_session(&self, session_id: &str) -> Option<ResolvedSession> {
+        let binding = self.session_bindings.get(session_id)?;
+        let registration = self
+            .workspaces
+            .iter()
+            .find(|entry| entry.workspace == binding.workspace)?
+            .clone();
+        Some(binding.resolve(registration))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -287,11 +332,11 @@ fn prune_stale(registry: &mut WorkspaceRegistry) -> BTreeMap<String, Registratio
     registry.workspaces.retain(|registration| {
         statuses.get(&registration.workspace) != Some(&RegistrationStatus::Stale)
     });
-    registry.sessions.retain(|_, workspace| {
+    registry.session_bindings.retain(|_, binding| {
         registry
             .workspaces
             .iter()
-            .any(|registration| &registration.workspace == workspace)
+            .any(|registration| registration.workspace == binding.workspace)
     });
     for pending in &mut registry.pending_sessions {
         pending.workspaces.retain(|workspace| {
@@ -334,7 +379,9 @@ pub fn register_workspace(workspace_root: &str, port: u16) -> io::Result<Workspa
 
     // Restarting CatDesk in a workspace releases its existing session bindings so
     // those conversations resolve the workspace again on their next tool call.
-    registry.sessions.retain(|_, bound| bound != &workspace);
+    registry
+        .session_bindings
+        .retain(|_, binding| binding.workspace != workspace);
     registry.worker_port_reservations.retain(|reservation| {
         !(reservation.workspace == workspace
             && reservation.pid == std::process::id()
@@ -402,7 +449,9 @@ pub fn unregister_workspace(workspace_root: &str, port: u16) -> io::Result<()> {
     registry
         .workspaces
         .retain(|entry| !(entry.workspace == workspace && entry.port == port));
-    registry.sessions.retain(|_, bound| bound != &workspace);
+    registry
+        .session_bindings
+        .retain(|_, binding| binding.workspace != workspace);
     for pending in &mut registry.pending_sessions {
         pending
             .workspaces
@@ -414,7 +463,7 @@ pub fn unregister_workspace(workspace_root: &str, port: u16) -> io::Result<()> {
     activate_front_pending(&mut registry);
 
     if registry.workspaces.is_empty()
-        && registry.sessions.is_empty()
+        && registry.session_bindings.is_empty()
         && registry.pending_sessions.is_empty()
         && registry.router_clients.is_empty()
         && registry.worker_port_reservations.is_empty()
@@ -471,7 +520,7 @@ pub fn unregister_router_client(workspace_root: &str) -> io::Result<()> {
         .worker_port_reservations
         .retain(|reservation| !(reservation.workspace == workspace && reservation.pid == pid));
     if registry.workspaces.is_empty()
-        && registry.sessions.is_empty()
+        && registry.session_bindings.is_empty()
         && registry.pending_sessions.is_empty()
         && registry.router_clients.is_empty()
         && registry.worker_port_reservations.is_empty()
@@ -507,7 +556,7 @@ fn has_live_router_clients_at(path: &Path) -> io::Result<bool> {
     prune_stale_router_clients(&mut registry);
     let has_clients = !registry.router_clients.is_empty();
     if registry.workspaces.is_empty()
-        && registry.sessions.is_empty()
+        && registry.session_bindings.is_empty()
         && registry.pending_sessions.is_empty()
         && registry.worker_port_reservations.is_empty()
         && !has_clients
@@ -520,20 +569,20 @@ fn has_live_router_clients_at(path: &Path) -> io::Result<bool> {
 }
 
 enum SessionResolution {
-    Resolved(WorkspaceRegistration),
+    Resolved(ResolvedSession),
     AwaitSelection { generation: u64 },
 }
 
 /// Resolve a ChatGPT session to a workspace. A single live workspace binds
 /// immediately; multiple live workspaces wait for the user to choose in TUI.
-pub fn resolve_session(session_id: &str) -> Result<WorkspaceRegistration, String> {
+pub fn resolve_session(session_id: &str) -> Result<ResolvedSession, String> {
     let path = registry_path().map_err(|error| error.to_string())?;
     resolve_session_at(&path, session_id)
 }
 
-fn resolve_session_at(path: &Path, session_id: &str) -> Result<WorkspaceRegistration, String> {
+fn resolve_session_at(path: &Path, session_id: &str) -> Result<ResolvedSession, String> {
     match begin_session_resolution_at(path, session_id)? {
-        SessionResolution::Resolved(registration) => Ok(registration),
+        SessionResolution::Resolved(session) => Ok(session),
         SessionResolution::AwaitSelection { generation } => {
             wait_for_session_selection_at(path, session_id, generation)
         }
@@ -545,18 +594,10 @@ fn begin_session_resolution_at(path: &Path, session_id: &str) -> Result<SessionR
     let mut registry = load_registry(path).map_err(|error| error.to_string())?;
     let statuses = prune_stale(&mut registry);
 
-    if let Some(workspace) = registry.sessions.get(session_id).cloned() {
-        if let Some(registration) = registry
-            .workspaces
-            .iter()
-            .find(|entry| entry.workspace == workspace)
-            .cloned()
-        {
-            remove_pending_session(&mut registry, session_id);
-            save_registry(path, &registry).map_err(|error| error.to_string())?;
-            return Ok(SessionResolution::Resolved(registration));
-        }
-        registry.sessions.remove(session_id);
+    if let Some(session) = registry.bound_session(session_id) {
+        remove_pending_session(&mut registry, session_id);
+        save_registry(path, &registry).map_err(|error| error.to_string())?;
+        return Ok(SessionResolution::Resolved(session));
     }
 
     let live = registry
@@ -573,12 +614,14 @@ fn begin_session_resolution_at(path: &Path, session_id: &str) -> Result<SessionR
             Err("No live CatDesk workspace is available for this ChatGPT session. Start CatDesk in the workspace you want to use, then retry the tool call.".to_string())
         }
         [only] => {
+            let binding = SessionBinding::new(&only.workspace);
+            let session = binding.resolve(only.clone());
             registry
-                .sessions
-                .insert(session_id.to_string(), only.workspace.clone());
+                .session_bindings
+                .insert(session_id.to_owned(), binding);
             remove_pending_session(&mut registry, session_id);
             save_registry(path, &registry).map_err(|error| error.to_string())?;
-            Ok(SessionResolution::Resolved(only.clone()))
+            Ok(SessionResolution::Resolved(session))
         }
         _ => {
             let workspaces = live
@@ -618,7 +661,7 @@ fn wait_for_session_selection_at(
     path: &Path,
     session_id: &str,
     generation: u64,
-) -> Result<WorkspaceRegistration, String> {
+) -> Result<ResolvedSession, String> {
     let timeout_ms: u64 = SESSION_SELECTION_TIMEOUT
         .as_millis()
         .try_into()
@@ -627,14 +670,8 @@ fn wait_for_session_selection_at(
         std::thread::sleep(SESSION_SELECTION_POLL_INTERVAL);
         let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
         let mut registry = load_registry(path).map_err(|error| error.to_string())?;
-        if let Some(workspace) = registry.sessions.get(session_id)
-            && let Some(registration) = registry
-                .workspaces
-                .iter()
-                .find(|entry| &entry.workspace == workspace)
-                .cloned()
-        {
-            return Ok(registration);
+        if let Some(session) = registry.bound_session(session_id) {
+            return Ok(session);
         }
         let Some(pending) = registry
             .pending_sessions
@@ -690,11 +727,11 @@ fn bind_pending_session_at(
     let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
     let mut registry = load_registry(path).map_err(|error| error.to_string())?;
 
-    if let Some(bound_workspace) = registry.sessions.get(session_id) {
+    if let Some(binding) = registry.session_bindings.get(session_id) {
         let registration = registry
             .workspaces
             .iter()
-            .find(|entry| &entry.workspace == bound_workspace)
+            .find(|entry| entry.workspace == binding.workspace)
             .cloned()
             .ok_or_else(|| "The selected CatDesk workspace is no longer registered.".to_string())?;
         remove_pending_session(&mut registry, session_id);
@@ -730,37 +767,48 @@ fn bind_pending_session_at(
     }
 
     registry
-        .sessions
-        .insert(session_id.to_string(), workspace.to_string());
+        .session_bindings
+        .insert(session_id.to_owned(), SessionBinding::new(workspace));
     remove_pending_generation(&mut registry, session_id, generation);
     save_registry(path, &registry).map_err(|error| error.to_string())?;
     Ok(registration)
 }
 
-pub fn bound_registration(session_id: &str) -> Result<Option<WorkspaceRegistration>, String> {
+pub fn bound_session(session_id: &str) -> Result<Option<ResolvedSession>, String> {
     let path = registry_path().map_err(|error| error.to_string())?;
-    bound_registration_at(&path, session_id)
+    let _lock = acquire_registry_lock(&path).map_err(|error| error.to_string())?;
+    let mut registry = load_registry(&path).map_err(|error| error.to_string())?;
+    prune_stale(&mut registry);
+    let session = registry.bound_session(session_id);
+    save_registry(&path, &registry).map_err(|error| error.to_string())?;
+    Ok(session)
 }
 
-fn bound_registration_at(
+pub fn mark_instruction_completed(session_id: &str, binding_id: &str) -> Result<(), String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    mark_instruction_completed_at(&path, session_id, binding_id)
+}
+
+fn mark_instruction_completed_at(
     path: &Path,
     session_id: &str,
-) -> Result<Option<WorkspaceRegistration>, String> {
+    binding_id: &str,
+) -> Result<(), String> {
     let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
     let mut registry = load_registry(path).map_err(|error| error.to_string())?;
-    prune_stale(&mut registry);
-    let registration = registry
-        .sessions
-        .get(session_id)
-        .and_then(|workspace| {
-            registry
-                .workspaces
-                .iter()
-                .find(|entry| &entry.workspace == workspace)
-        })
-        .cloned();
-    save_registry(path, &registry).map_err(|error| error.to_string())?;
-    Ok(registration)
+    // An instruction returned by a previous binding must not unlock a new one.
+    let binding = registry
+        .session_bindings
+        .get_mut(session_id)
+        .filter(|binding| binding.id == binding_id)
+        .ok_or_else(|| {
+            "The CatDesk workspace binding changed. Call catdesk_instruction again.".to_string()
+        })?;
+    if !binding.instruction_completed {
+        binding.instruction_completed = true;
+        save_registry(path, &registry).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn session_id_from_request(body: &Value) -> Option<&str> {
@@ -903,10 +951,62 @@ mod tests {
         let first = resolve_session_at(&path, "session-a").expect("bind first session");
         let second = resolve_session_at(&path, "session-b").expect("bind second session");
 
-        assert_eq!(first.workspace, "/tmp/project-a");
-        assert_eq!(second, first);
+        assert_eq!(first.registration.workspace, "/tmp/project-a");
+        assert_eq!(second.registration, first.registration);
+        assert_ne!(second.binding_id, first.binding_id);
+        assert!(!first.instruction_completed);
+        assert!(!second.instruction_completed);
+
+        mark_instruction_completed_at(&path, "session-a", &first.binding_id)
+            .expect("complete instruction for first session");
         let registry = load_registry(&path).unwrap();
-        assert_eq!(registry.sessions.len(), 2);
+        assert_eq!(registry.session_bindings.len(), 2);
+        assert!(
+            registry
+                .bound_session("session-a")
+                .unwrap()
+                .instruction_completed
+        );
+        assert!(
+            !registry
+                .bound_session("session-b")
+                .unwrap()
+                .instruction_completed
+        );
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_replacement_binding_does_not_accept_an_old_instruction_response() {
+        let path = test_registry_path("replaced-session-instruction");
+        let worker = MockHealthWorker::new("/tmp/project-a");
+        let registration = WorkspaceRegistration {
+            workspace: "/tmp/project-a".into(),
+            port: worker.port,
+            pid: std::process::id(),
+        };
+        let mut registry = WorkspaceRegistry {
+            workspaces: vec![registration],
+            ..WorkspaceRegistry::default()
+        };
+        save_test_registry(&path, &registry);
+        let original = resolve_session_at(&path, "session-a").expect("original binding");
+        mark_instruction_completed_at(&path, "session-a", &original.binding_id)
+            .expect("complete original instruction");
+
+        save_test_registry(&path, &registry);
+        let replacement = resolve_session_at(&path, "session-a").expect("replacement binding");
+        assert_ne!(replacement.binding_id, original.binding_id);
+        assert_eq!(replacement.registration, original.registration);
+        assert!(mark_instruction_completed_at(&path, "session-a", &original.binding_id).is_err());
+        registry = load_registry(&path).unwrap();
+        assert!(
+            !registry
+                .bound_session("session-a")
+                .unwrap()
+                .instruction_completed
+        );
 
         let _ = fs::remove_file(path);
     }
@@ -954,7 +1054,7 @@ mod tests {
             .expect("bind selected workspace");
         assert_eq!(selected.workspace, "/tmp/project-b");
         let resolved = resolve_session_at(&path, "session-a").expect("reuse binding");
-        assert_eq!(resolved.workspace, "/tmp/project-b");
+        assert_eq!(resolved.registration.workspace, "/tmp/project-b");
 
         let _ = fs::remove_file(path);
     }
@@ -1118,8 +1218,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut sessions = BTreeMap::new();
-        sessions.insert("existing-session".into(), "/tmp/project-a".into());
+        let session_bindings = BTreeMap::from([(
+            "existing-session".into(),
+            SessionBinding::new("/tmp/project-a"),
+        )]);
         save_test_registry(
             &path,
             &WorkspaceRegistry {
@@ -1128,23 +1230,23 @@ mod tests {
                     port,
                     pid: std::process::id(),
                 }],
-                sessions,
+                session_bindings,
                 ..WorkspaceRegistry::default()
             },
         );
 
         let existing = resolve_session_at(&path, "existing-session")
             .expect("existing binding survives inconclusive health probe");
-        assert_eq!(existing.workspace, "/tmp/project-a");
+        assert_eq!(existing.registration.workspace, "/tmp/project-a");
         assert!(resolve_session_at(&path, "new-session").is_err());
 
         let remaining = load_registry(&path).unwrap();
         assert_eq!(remaining.workspaces.len(), 1);
         assert_eq!(
             remaining
-                .sessions
+                .session_bindings
                 .get("existing-session")
-                .map(String::as_str),
+                .map(|binding| binding.workspace.as_str()),
             Some("/tmp/project-a")
         );
 
@@ -1171,8 +1273,10 @@ mod tests {
             stream.shutdown(std::net::Shutdown::Write).unwrap();
         });
 
-        let mut sessions = BTreeMap::new();
-        sessions.insert("existing-session".into(), "/tmp/project-a".into());
+        let session_bindings = BTreeMap::from([(
+            "existing-session".into(),
+            SessionBinding::new("/tmp/project-a"),
+        )]);
         save_test_registry(
             &path,
             &WorkspaceRegistry {
@@ -1181,7 +1285,7 @@ mod tests {
                     port,
                     pid: std::process::id(),
                 }],
-                sessions,
+                session_bindings,
                 ..WorkspaceRegistry::default()
             },
         );
@@ -1190,7 +1294,7 @@ mod tests {
         thread.join().unwrap();
         let remaining = load_registry(&path).unwrap();
         assert!(remaining.workspaces.is_empty());
-        assert!(remaining.sessions.is_empty());
+        assert!(remaining.session_bindings.is_empty());
 
         let _ = fs::remove_file(path);
     }
@@ -1220,8 +1324,8 @@ mod tests {
     fn occupied_workspace_can_bind_another_session() {
         let path = test_registry_path("shared-workspace");
         let worker = MockHealthWorker::new("/tmp/project-a");
-        let mut sessions = BTreeMap::new();
-        sessions.insert("existing".into(), "/tmp/project-a".into());
+        let session_bindings =
+            BTreeMap::from([("existing".into(), SessionBinding::new("/tmp/project-a"))]);
         save_test_registry(
             &path,
             &WorkspaceRegistry {
@@ -1230,15 +1334,15 @@ mod tests {
                     port: worker.port,
                     pid: std::process::id(),
                 }],
-                sessions,
+                session_bindings,
                 ..WorkspaceRegistry::default()
             },
         );
 
         let resolved = resolve_session_at(&path, "new-session").expect("share workspace");
-        assert_eq!(resolved.workspace, "/tmp/project-a");
+        assert_eq!(resolved.registration.workspace, "/tmp/project-a");
         let registry = load_registry(&path).unwrap();
-        assert_eq!(registry.sessions.len(), 2);
+        assert_eq!(registry.session_bindings.len(), 2);
         let _ = fs::remove_file(path);
     }
 

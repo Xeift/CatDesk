@@ -122,7 +122,7 @@ Feel free to fork CatDesk and make your own version!
    catdesk
    ```
 
-   Choose `Control Computer`, `Control Browser`, or `Both`.
+   First choose `[1] Control Computer`, `[2] Control Browser`, or `[3] Both`. Then choose `[1] Read & write` or `[2] Read-only`. Press Esc on the second screen to go back. Neither choice has a default or is remembered; choose both on every launch. `s` opens Settings for other preferences, not tool permissions.
 
    On first launch, enter your **ngrok authtoken** and **static domain** from the [ngrok dashboard](https://dashboard.ngrok.com/get-started/setup). CatDesk will save them for future launches.
 
@@ -205,9 +205,9 @@ catdesk
 
 The new foreground process also runs as a workspace worker on a free local port in `3201`–`3299`, without opening another tunnel or connector.
 
-For `tools/call`, CatDesk requires `_meta["openai/session"]`, an anonymized conversation identifier. The router's `tools/list` exposes CatDesk computer tools and discovers browser tools directly from `chrome-devtools-mcp` on the first discovery request, without consulting live workers or requiring a session ID. It starts `chrome-devtools-mcp` to fetch the actual tool schemas and caches successful discovery for the router process; a failed discovery returns `DevToolsDiscoveryUnavailable` and can be retried by a subsequent `tools/list` request. If only one live workspace is available, a new session binds there automatically, and multiple sessions may share that workspace. If multiple live workspaces are available, CatDesk pauses the first tool call and asks the user in TUI which workspace to bind. Later tool calls stay in the selected workspace. If the bound worker does not support a requested tool, it returns an error. The router never migrates a bound session. CatDesk stores the local workspace/session mapping in `~/.catdesk/workspace_id.toml`.
+For `tools/call`, CatDesk requires `_meta["openai/session"]`, an anonymized conversation identifier. The router's `tools/list` exposes CatDesk computer tools and discovers browser tools directly from `chrome-devtools-mcp` on the first discovery request, without consulting live workers or requiring a session ID. It starts `chrome-devtools-mcp` to fetch the actual tool schemas and caches successful discovery for the router process; a failed discovery returns `DevToolsDiscoveryUnavailable` and can be retried by a subsequent `tools/list` request. If only one live workspace is available, a new session binds there automatically, and multiple sessions may share that workspace. If multiple live workspaces are available, CatDesk pauses the first tool call and asks the user in TUI which workspace to bind. After binding, each session must call `catdesk_instruction` successfully before it can use other tools. The selected worker returns the tool names enabled in that workspace; the connector's global `tools/list` remains unchanged. If a session is bound again, it must read the instructions for the new binding. Later tool calls stay in the selected workspace. If the bound worker does not support a requested tool, it returns an error. The router never migrates a bound session. CatDesk stores the local workspace/session mapping in `~/.catdesk/workspace_id.toml`.
 
-This means Project A and Project B can stay isolated behind their own CatDesk workspace guards while sharing one ChatGPT connector. Restarting CatDesk inside a workspace clears that workspace's existing session bindings, so those conversations resolve a workspace again on their next tool call. The separate background router on port `3200` stays alive while workers are registered, and workers attempt to restore it if its tunnel disappears. Connector identity settings (MCP slug and ngrok domain) cannot be changed while other CatDesk workspaces are active. Quit the other workspaces first, then make the change before starting services. Other shared configuration changes are persisted across workspaces, but running workers keep their startup mode and browser capabilities until restarted.
+This means Project A and Project B can stay isolated behind their own CatDesk workspace guards while sharing one ChatGPT connector. Restarting CatDesk inside a workspace clears that workspace's existing session bindings, so those conversations resolve a workspace again on their next tool call. The separate background router on port `3200` stays alive while workers are registered, and workers attempt to restore it if its tunnel disappears. Connector identity settings (MCP slug and ngrok domain) cannot be changed while other CatDesk workspaces are active. Quit the other workspaces first, then make the change before starting services. The connector and other global preferences remain shared in `~/.catdesk/config.toml`. The control scope and tool permissions are not saved; each worker keeps the choices made at its own launch.
 
 # Stack
 
@@ -225,7 +225,7 @@ This means Project A and Project B can stay isolated behind their own CatDesk wo
 
 # Tools
 
-CatDesk has two local tool modes: `multi-tools` exposes 10 tools by default (11 when Library handoff is enabled), and `read-only` exposes 3 tools by default (4 when Library handoff is enabled).
+`Read & write` exposes 10 local tools (11 with Library handoff), and `Read-only` exposes 3 (4 with handoff).
 
 CatDesk's local tools in `multi-tools` mode are:
 

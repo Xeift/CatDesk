@@ -414,8 +414,6 @@ pub struct AppConfig {
     #[serde(default = "default_sandbox_enabled")]
     pub sandbox_enabled: bool,
     pub theme: String,
-    pub mode: Mode,
-    pub tool_mode: ToolMode,
     #[serde(default)]
     pub usage_by_model: BTreeMap<String, UsageTotals>,
     #[serde(default)]
@@ -446,8 +444,6 @@ impl Default for AppConfig {
             handoff_enabled: false,
             sandbox_enabled: true,
             theme: theme::DEFAULT_THEME_ID.to_string(),
-            mode: Mode::Both,
-            tool_mode: ToolMode::MultiTools,
             usage_by_model: BTreeMap::new(),
             usage_epoch: None,
             selected_browser: None,
@@ -647,7 +643,7 @@ impl Mode {
 }
 
 /// Which local toolset to expose in MCP.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolMode {
     MultiTools, // codex/claude-style workspace tools
@@ -655,41 +651,14 @@ pub enum ToolMode {
 }
 
 impl ToolMode {
-    pub fn all() -> &'static [Self] {
-        const TOOL_MODES: [ToolMode; 2] = [ToolMode::MultiTools, ToolMode::ReadOnly];
-        &TOOL_MODES
-    }
-
     pub fn label(self) -> &'static str {
-        match self {
-            ToolMode::MultiTools => "multi-tools",
-            ToolMode::ReadOnly => "read-only",
-        }
+        self.label_for(UiLanguage::English)
     }
 
     pub fn label_for(self, language: UiLanguage) -> &'static str {
-        match (self, language) {
-            (ToolMode::MultiTools, UiLanguage::English) => "multi-tools",
-            (ToolMode::ReadOnly, UiLanguage::English) => "read-only",
-            (ToolMode::MultiTools, UiLanguage::TraditionalChinese) => "多工具",
-            (ToolMode::ReadOnly, UiLanguage::TraditionalChinese) => "唯讀",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
         match self {
-            ToolMode::MultiTools => "Expose workspace read/write tools plus run_command.",
-            ToolMode::ReadOnly => "Expose safe read-only workspace tools only.",
-        }
-    }
-
-    pub fn description_for(self, language: UiLanguage) -> &'static str {
-        if language == UiLanguage::English {
-            return self.description();
-        }
-        match self {
-            ToolMode::MultiTools => "提供工作區讀寫工具與 run_command。",
-            ToolMode::ReadOnly => "只提供安全的唯讀工作區工具。",
+            Self::MultiTools => language.text("Read & write", "讀寫"),
+            Self::ReadOnly => language.text("Read-only", "唯讀"),
         }
     }
 
@@ -1065,8 +1034,9 @@ impl AppState {
 
         Ok(Self {
             theme: config.theme,
-            mode: config.mode,
-            tool_mode: config.tool_mode,
+            // The interactive launcher sets both choices before serving tools.
+            mode: Mode::Computer,
+            tool_mode: ToolMode::ReadOnly,
             show_detail_mode: config.show_detail_mode,
             ui_language: config.ui_language,
             mcp_slug,
@@ -1170,15 +1140,6 @@ impl AppState {
         if self.theme != self.persisted_config.theme {
             config.theme = self.theme.clone();
         }
-        // Mode and tool mode describe live server capabilities. A worker must
-        // never write stale in-memory values over another worker's settings.
-        // They are editable only before this worker starts serving requests.
-        if !self.server_running && self.mode != self.persisted_config.mode {
-            config.mode = self.mode;
-        }
-        if !self.server_running && self.tool_mode != self.persisted_config.tool_mode {
-            config.tool_mode = self.tool_mode;
-        }
         if self.show_detail_mode != self.persisted_config.show_detail_mode {
             config.show_detail_mode = self.show_detail_mode;
         }
@@ -1242,10 +1203,6 @@ impl AppState {
         let config = self.app_config()?;
         config.save_to_path(&self.config_path)?;
         self.theme = config.theme.clone();
-        if !self.server_running {
-            self.mode = config.mode;
-            self.tool_mode = config.tool_mode;
-        }
         self.show_detail_mode = config.show_detail_mode;
         self.ui_language = config.ui_language;
         self.ngrok_domain = config.ngrok_domain.clone();
@@ -1764,8 +1721,8 @@ mod tests {
         .expect("load app state");
 
         assert_eq!(app.theme, "neon");
-        assert!(matches!(app.mode, Mode::Browser));
-        assert!(matches!(app.tool_mode, ToolMode::MultiTools));
+        assert_eq!(app.mode, Mode::Computer);
+        assert_eq!(app.tool_mode, ToolMode::ReadOnly);
         assert!(matches!(app.show_detail_mode, ShowDetailMode::Collapsed));
         assert!(app.set_catdesk_as_co_author);
         assert!(!app.handoff_enabled);
@@ -1853,8 +1810,8 @@ toolCallCount = 1
         )
         .expect("create app state");
         app.theme = "neon".into();
-        app.mode = Mode::Computer;
-        app.tool_mode = ToolMode::ReadOnly;
+        app.mode = Mode::Both;
+        app.tool_mode = ToolMode::MultiTools;
         app.handoff_enabled = true;
         app.usage_by_model
             .entry(CURRENT_USAGE_BUCKET.to_string())
@@ -1865,8 +1822,6 @@ toolCallCount = 1
 
         let saved = AppConfig::load_from_path(&config_path).expect("load config file");
         assert_eq!(saved.theme, "neon");
-        assert!(matches!(saved.mode, Mode::Computer));
-        assert!(matches!(saved.tool_mode, ToolMode::ReadOnly));
         assert!(saved.handoff_enabled);
         let saved_usage = saved
             .usage_by_model
@@ -1884,6 +1839,8 @@ toolCallCount = 1
         )
         .expect("reload app state");
         assert_eq!(reloaded.all_time_usage_totals().total_tokens, 20);
+        assert_eq!(reloaded.mode, Mode::Computer);
+        assert_eq!(reloaded.tool_mode, ToolMode::ReadOnly);
         assert!(reloaded.handoff_enabled);
         assert_eq!(reloaded.session_usage_totals, UsageTotals::default());
 
@@ -2026,42 +1983,51 @@ toolCallCount = 1
     }
 
     #[test]
-    fn shared_config_does_not_override_running_worker_mode() {
-        let unique = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
+    fn launch_choices_are_not_saved_or_reloaded() {
+        let (mut first, root, config_path) = test_app("catdesk-launch-choices");
+        first.mode = Mode::Both;
+        first.tool_mode = ToolMode::MultiTools;
+        first.persist_state().unwrap();
+
+        let open = || {
+            AppState::from_config_path(
+                8788,
+                root.to_string_lossy().into_owned(),
+                config_path.clone(),
+            )
             .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("catdesk-shared-live-mode-{unique}"));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join(APP_CONFIG_FILE_NAME);
-        let mut running =
-            AppState::from_config_path(8787, root.to_string_lossy().into_owned(), path.clone())
-                .unwrap();
-        let mut settings =
-            AppState::from_config_path(8788, root.to_string_lossy().into_owned(), path.clone())
-                .unwrap();
-        running.server_running = true;
-        let original = running.mode;
-        settings.mode = if original == Mode::Browser {
-            Mode::Computer
-        } else {
-            Mode::Browser
         };
-        settings.persist_state().unwrap();
-        running.record_turn_usage(3, 4);
-        running.persist_state().unwrap();
-        assert_eq!(running.mode, original);
+        let mut second = open();
         assert_eq!(
-            AppConfig::load_from_path(&path).unwrap().mode,
-            settings.mode
+            (second.mode, second.tool_mode),
+            (Mode::Computer, ToolMode::ReadOnly)
         );
-        running.record_turn_usage(1, 2);
-        running.persist_state().unwrap();
+        second.mode = Mode::Browser;
+        second.persist_state().unwrap();
+
+        first.server_running = true;
+        first.record_turn_usage(3, 4);
+        first.persist_state().unwrap();
         assert_eq!(
-            AppConfig::load_from_path(&path).unwrap().mode,
-            settings.mode
+            (first.mode, first.tool_mode),
+            (Mode::Both, ToolMode::MultiTools)
         );
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            (second.mode, second.tool_mode),
+            (Mode::Browser, ToolMode::ReadOnly)
+        );
+        let reloaded = open();
+        assert_eq!(
+            (reloaded.mode, reloaded.tool_mode),
+            (Mode::Computer, ToolMode::ReadOnly)
+        );
+
+        let config: toml::Value =
+            toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        for key in ["mode", "toolMode", "workspaces"] {
+            assert!(config.get(key).is_none(), "{key} must not be persisted");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
