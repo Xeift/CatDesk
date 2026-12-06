@@ -939,6 +939,23 @@ fn center_dashboard_detail(
     line
 }
 
+fn dashboard_tool_line(
+    text: &str,
+    style: Style,
+    center_x: usize,
+    columns: &std::ops::Range<usize>,
+) -> Line<'static> {
+    let width = columns.len();
+    let text = trim_line(text, width);
+    let mut line = center_dashboard_detail(
+        Line::styled(text, style),
+        center_x.saturating_sub(columns.start),
+        width,
+    );
+    line.spans.insert(0, Span::raw(" ".repeat(columns.start)));
+    line
+}
+
 fn format_last_tool_call_elapsed(last_tool_call_ms: Option<u128>, now_millis: u128) -> String {
     let Some(last_tool_call_ms) = last_tool_call_ms else {
         return "--".to_string();
@@ -3792,6 +3809,23 @@ mod tests {
             super::terminal_cell_width(&before_text),
             super::terminal_cell_width(&after_text)
         );
+    }
+
+    #[test]
+    fn dashboard_tool_line_uses_the_graph_width_without_moving_the_router_anchor() {
+        let text = "tools/call:a_long_tool_name_that_could_not_fit_the_old_dashboard_cap";
+        assert!(super::terminal_cell_width(text) > super::FLOW_ROW_CELLS);
+        let columns = 4..78;
+        let line = super::dashboard_tool_line(text, super::Style::default(), 39, &columns);
+        let line_text = line.to_string();
+        assert!(line.width() <= columns.end);
+        assert!(line_text.contains(text), "{line_text}");
+        let center = dashboard_test_text_center_twice(&line_text, text);
+        assert!(center.abs_diff(2 * 39) <= 1, "{line_text}");
+
+        let narrow = super::dashboard_tool_line(text, super::Style::default(), 15, &(4..29));
+        assert_eq!(narrow.width(), 29);
+        assert!(narrow.to_string().trim_end().ends_with("..."));
     }
 
     #[test]
@@ -8052,6 +8086,29 @@ struct DashboardTopology {
     center_x: usize,
 }
 
+impl DashboardTopology {
+    fn visible_columns(&self, width: usize) -> std::ops::Range<usize> {
+        let mut left = width;
+        let mut right = 0;
+        for line in &self.lines {
+            let mut column = 0;
+            for span in &line.spans {
+                let content = span.content.as_ref();
+                let visible = content.trim_start();
+                let start =
+                    column + terminal_cell_width(&content[..content.len() - visible.len()]);
+                let end = start + terminal_cell_width(visible.trim_end());
+                if start < end && start < width {
+                    left = left.min(start);
+                    right = right.max(end.min(width));
+                }
+                column += span.width();
+            }
+        }
+        left.min(right)..right
+    }
+}
+
 fn dashboard_instruction_suffix(
     instruction: &workspace_router::DashboardInstruction,
     width: usize,
@@ -8576,15 +8633,19 @@ fn draw_ui(
     ]);
 
     let mut bottom_topology = None;
-    let detail_center = if show_dashboard {
+    let detail_layout = if show_dashboard {
         let progress = app.flows.iter().find_map(|flow| flow_topology_progress(flow, now_millis));
         // One row below the graph belongs to the current tool name.
         let topology_area = Rect {
             height: status_content.height.saturating_sub(1),
             ..status_content
         };
-        let DashboardTopology { lines: topology, center_x } =
-            dashboard_topology_lines(app, &palette, topology_area, progress);
+        let topology = dashboard_topology_lines(app, &palette, topology_area, progress);
+        let detail_columns = app.workspace_worker.then(|| topology.visible_columns(status_width));
+        let DashboardTopology {
+            lines: topology,
+            center_x,
+        } = topology;
         if status_lines.len() + topology.len() < status_content_height
             && status_lines.iter().all(|line| line.width() <= status_width)
         {
@@ -8593,7 +8654,7 @@ fn draw_ui(
             // Keep the graph and the tool name together below wrapping metadata.
             bottom_topology = Some(topology);
         }
-        Some(center_x)
+        Some((center_x, detail_columns))
     } else {
         None
     };
@@ -8602,11 +8663,15 @@ fn draw_ui(
         Some(topology) => status_content_height.saturating_sub(topology.len()).min(1),
         None => status_content_height.saturating_sub(status_lines.len()),
     };
-    if let Some(center_x) = detail_center.filter(|_| flow_room > 0) {
+    if let Some((center_x, columns)) = detail_layout.filter(|_| flow_room > 0) {
         let lines = bottom_topology.as_mut().unwrap_or(&mut status_lines);
         let call_line = |text: &str| {
-            let text = trim_line(text, FLOW_ROW_CELLS.min(status_width));
-            center_dashboard_detail(Line::styled(text, flow_meta_style), center_x, status_width)
+            if let Some(columns) = &columns {
+                dashboard_tool_line(text, flow_meta_style, center_x, columns)
+            } else {
+                let text = trim_line(text, FLOW_ROW_CELLS.min(status_width));
+                center_dashboard_detail(Line::styled(text, flow_meta_style), center_x, status_width)
+            }
         };
         let telemetry_line = |usage| {
             center_dashboard_detail(
