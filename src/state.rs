@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
 use crate::mascot::{self, MascotPack};
-use crate::theme;
 
 /// Log entry displayed in the TUI.
 #[derive(Clone)]
@@ -414,7 +413,6 @@ pub struct AppConfig {
     pub handoff_enabled: bool,
     #[serde(default = "default_sandbox_enabled")]
     pub sandbox_enabled: bool,
-    pub theme: String,
     #[serde(default)]
     pub usage_by_model: BTreeMap<String, UsageTotals>,
     #[serde(default)]
@@ -444,7 +442,6 @@ impl Default for AppConfig {
             set_catdesk_as_co_author: false,
             handoff_enabled: false,
             sandbox_enabled: true,
-            theme: theme::DEFAULT_THEME_ID.to_string(),
             usage_by_model: BTreeMap::new(),
             usage_epoch: None,
             selected_browser: None,
@@ -679,7 +676,6 @@ impl ToolMode {
 
 /// Shared application state across server, ngrok, and TUI.
 pub struct AppState {
-    pub theme: String,
     pub mode: Mode,
     pub tool_mode: ToolMode,
     pub show_detail_mode: ShowDetailMode,
@@ -1037,7 +1033,6 @@ impl AppState {
         };
 
         Ok(Self {
-            theme: config.theme,
             // The interactive launcher sets both choices before serving tools.
             mode: Mode::Computer,
             tool_mode: ToolMode::ReadOnly,
@@ -1090,10 +1085,6 @@ impl AppState {
         })
     }
 
-    pub fn current_theme(&self) -> &'static theme::ThemeDef {
-        theme::resolve(&self.theme)
-    }
-
     pub fn mcp_path(&self) -> String {
         format!("/{}/mcp", self.mcp_slug)
     }
@@ -1142,9 +1133,6 @@ impl AppState {
         }
         if self.sandbox_enabled != self.persisted_config.sandbox_enabled {
             config.sandbox_enabled = self.sandbox_enabled;
-        }
-        if self.theme != self.persisted_config.theme {
-            config.theme = self.theme.clone();
         }
         if self.show_detail_mode != self.persisted_config.show_detail_mode {
             config.show_detail_mode = self.show_detail_mode;
@@ -1208,7 +1196,6 @@ impl AppState {
         let _lock = acquire_config_lock(&self.config_path)?;
         let config = self.app_config()?;
         config.save_to_path(&self.config_path)?;
-        self.theme = config.theme.clone();
         self.show_detail_mode = config.show_detail_mode;
         self.ui_language = config.ui_language;
         self.ngrok_domain = config.ngrok_domain.clone();
@@ -1738,7 +1725,6 @@ mod tests {
         )
         .expect("load app state");
 
-        assert_eq!(app.theme, "neon");
         assert_eq!(app.mode, Mode::Computer);
         assert_eq!(app.tool_mode, ToolMode::ReadOnly);
         assert!(matches!(app.show_detail_mode, ShowDetailMode::Collapsed));
@@ -1758,6 +1744,8 @@ mod tests {
 
         let migrated = std::fs::read_to_string(&config_path).expect("read migrated config");
         assert!(!migrated.contains("[usageTotals]"));
+        let migrated_config: toml::Value = toml::from_str(&migrated).unwrap();
+        assert!(migrated_config.get("theme").is_none());
         assert!(migrated.contains("[usageByModel.\"through-gpt-5.6\"]"));
         assert!(migrated.contains("toolInputTokens = 120"));
         assert!(migrated.contains("toolOutputTokens = 34"));
@@ -1778,8 +1766,7 @@ mod tests {
         let config_path = workspace.join(APP_CONFIG_FILE_NAME);
         std::fs::write(
             &config_path,
-            r#"theme = "neon"
-mode = "both"
+            r#"mode = "both"
 toolMode = "multiTools"
 
 [usageTotals]
@@ -1827,7 +1814,6 @@ toolCallCount = 1
             config_path.clone(),
         )
         .expect("create app state");
-        app.theme = "neon".into();
         app.mode = Mode::Both;
         app.tool_mode = ToolMode::MultiTools;
         app.handoff_enabled = true;
@@ -1839,7 +1825,6 @@ toolCallCount = 1
         app.persist_state().expect("persist state");
 
         let saved = AppConfig::load_from_path(&config_path).expect("load config file");
-        assert_eq!(saved.theme, "neon");
         assert!(saved.handoff_enabled);
         let saved_usage = saved
             .usage_by_model
@@ -1876,10 +1861,7 @@ toolCallCount = 1
         std::fs::create_dir_all(&workspace).expect("create temp workspace");
         let router_config_path = workspace.join(APP_CONFIG_FILE_NAME);
 
-        let mut router_config = AppConfig {
-            theme: "neon".into(),
-            ..AppConfig::default()
-        };
+        let mut router_config = AppConfig::default();
         router_config
             .usage_by_model
             .entry(CURRENT_USAGE_BUCKET.to_string())
@@ -1911,7 +1893,6 @@ toolCallCount = 1
 
         let shared_config =
             AppConfig::load_from_path(&router_config_path).expect("reload shared config");
-        assert_eq!(shared_config.theme, "neon");
         let usage = shared_config
             .usage_by_model
             .get(CURRENT_USAGE_BUCKET)
@@ -2058,12 +2039,9 @@ toolCallCount = 1
         std::fs::create_dir_all(&workspace).expect("create temp workspace");
         let config_path = workspace.join(APP_CONFIG_FILE_NAME);
 
-        AppConfig {
-            theme: "dark".into(),
-            ..AppConfig::default()
-        }
-        .save_to_path(&config_path)
-        .expect("save initial config");
+        AppConfig::default()
+            .save_to_path(&config_path)
+            .expect("save initial config");
 
         let mut workspace_a = AppState::from_config_path(
             8787,
@@ -2078,16 +2056,16 @@ toolCallCount = 1
         )
         .expect("create workspace B");
 
-        workspace_b.theme = "light".into();
+        workspace_b.ui_language = UiLanguage::TraditionalChinese;
         workspace_b
             .persist_state()
-            .expect("persist workspace B theme");
+            .expect("persist workspace B language");
 
         workspace_a.record_turn_usage(10, 5);
         workspace_a
             .persist_state()
             .expect("persist workspace A usage");
-        assert_eq!(workspace_a.theme, "light");
+        assert_eq!(workspace_a.ui_language, UiLanguage::TraditionalChinese);
 
         workspace_a.record_turn_usage(3, 2);
         workspace_a
@@ -2095,7 +2073,7 @@ toolCallCount = 1
             .expect("persist workspace A usage again");
 
         let saved = AppConfig::load_from_path(&config_path).expect("reload shared config");
-        assert_eq!(saved.theme, "light");
+        assert_eq!(saved.ui_language, UiLanguage::TraditionalChinese);
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
@@ -2276,7 +2254,6 @@ toolCallCount = 1
         std::fs::write(
             &config_path,
             r#"
-theme = "concise"
 mode = "both"
 toolMode = "multiTools"
 partnerBinagotchySeed = "00000000000000ff"

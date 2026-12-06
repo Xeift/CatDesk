@@ -1,6 +1,6 @@
 use crate::{
     mascot::{MascotPack, TuiMascotFrame, render_tui_lines},
-    theme,
+    palette::{Palette, TUI_PALETTE},
 };
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{
@@ -34,13 +34,12 @@ const CATDESK_WORDMARK: [&str; 3] = [
 
 pub async fn run_startup_intro(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    theme: &theme::ThemeDef,
     mascot: &MascotPack,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     loop {
         let elapsed = started.elapsed();
-        terminal.draw(|frame| draw_startup_frame(frame, theme, mascot, elapsed))?;
+        terminal.draw(|frame| draw_startup_frame(frame, mascot, elapsed))?;
 
         if elapsed >= STARTUP_DURATION {
             return Ok(());
@@ -57,14 +56,13 @@ pub async fn run_startup_intro(
 
 pub fn draw_startup_frame(
     frame: &mut Frame,
-    theme: &theme::ThemeDef,
     mascot: &MascotPack,
     elapsed: Duration,
 ) {
     let area = frame.area();
     frame.render_widget(Clear, area);
 
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let elapsed_ms = elapsed.as_millis();
     let Some(initial_frame) = mascot.tui_frames.first() else {
         draw_wordmark_only(frame, area, &palette, elapsed_ms);
@@ -110,7 +108,7 @@ pub fn draw_startup_frame(
 fn draw_horizontal_lockup(
     frame: &mut Frame,
     area: Rect,
-    palette: &theme::Palette,
+    palette: &Palette,
     mascot: &MascotPack,
     initial_frame: &TuiMascotFrame,
     mascot_width: u16,
@@ -162,7 +160,7 @@ fn draw_horizontal_lockup(
 fn draw_compact_lockup(
     frame: &mut Frame,
     area: Rect,
-    palette: &theme::Palette,
+    palette: &Palette,
     mascot: &MascotPack,
     initial_frame: &TuiMascotFrame,
     mascot_width: u16,
@@ -217,7 +215,7 @@ fn draw_compact_lockup(
     }
 }
 
-fn draw_wordmark_only(frame: &mut Frame, area: Rect, palette: &theme::Palette, elapsed_ms: u128) {
+fn draw_wordmark_only(frame: &mut Frame, area: Rect, palette: &Palette, elapsed_ms: u128) {
     let height = if area.height >= 5 { 5 } else { area.height };
     let compact = centered_area(
         area,
@@ -230,7 +228,7 @@ fn draw_wordmark_only(frame: &mut Frame, area: Rect, palette: &theme::Palette, e
 fn draw_wordmark(
     frame: &mut Frame,
     area: Rect,
-    palette: &theme::Palette,
+    palette: &Palette,
     elapsed_ms: u128,
     alignment: Alignment,
 ) {
@@ -328,7 +326,7 @@ fn draw_mascot_reveal(
     area: Rect,
     mascot: &MascotPack,
     initial_frame: &TuiMascotFrame,
-    palette: &theme::Palette,
+    palette: &Palette,
     elapsed_ms: u128,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -458,7 +456,7 @@ fn reveal_pixel_color(
     flash: f32,
     fill_started: bool,
     fill_limit: usize,
-    palette: &theme::Palette,
+    palette: &Palette,
 ) -> Option<Color> {
     if settled && flash > 0.32 && order_index.is_some() {
         return Some(palette.info_fg);
@@ -748,7 +746,7 @@ fn version_label() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
 
-fn draw_skip_hint(frame: &mut Frame, area: Rect, palette: &theme::Palette) {
+fn draw_skip_hint(frame: &mut Frame, area: Rect, palette: &Palette) {
     if area.height < 2 {
         return;
     }
@@ -804,11 +802,10 @@ mod tests {
     fn startup_screen_renders_binagotchy_outline_wordmark_and_version() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).expect("create test terminal");
-        let theme = crate::theme::all()[0];
         let mascot = mascot::build_workspace_mascot(1);
 
         terminal
-            .draw(|frame| draw_startup_frame(frame, &theme, &mascot, Duration::from_millis(1_000)))
+            .draw(|frame| draw_startup_frame(frame, &mascot, Duration::from_millis(1_000)))
             .expect("draw startup frame");
 
         let text = buffer_text(&terminal);
@@ -823,11 +820,10 @@ mod tests {
     fn startup_screen_uses_stacked_layout_in_small_terminal() {
         let backend = TestBackend::new(60, 24);
         let mut terminal = Terminal::new(backend).expect("create test terminal");
-        let theme = crate::theme::all()[0];
         let mascot = mascot::build_workspace_mascot(1);
 
         terminal
-            .draw(|frame| draw_startup_frame(frame, &theme, &mascot, Duration::from_millis(1_000)))
+            .draw(|frame| draw_startup_frame(frame, &mascot, Duration::from_millis(1_000)))
             .expect("draw compact startup frame");
 
         let text = buffer_text(&terminal);
@@ -840,7 +836,6 @@ mod tests {
     fn startup_fill_restores_binagotchy_rgb_colors() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).expect("create test terminal");
-        let theme = crate::theme::all()[0];
         let mascot = mascot::build_workspace_mascot(1);
         let expected_rgb = mascot
             .tui_frames
@@ -855,7 +850,7 @@ mod tests {
             .expect("mascot rgb color");
 
         terminal
-            .draw(|frame| draw_startup_frame(frame, &theme, &mascot, Duration::from_millis(1_150)))
+            .draw(|frame| draw_startup_frame(frame, &mascot, Duration::from_millis(1_150)))
             .expect("draw filled startup frame");
 
         let buffer = terminal.backend().buffer();

@@ -12,11 +12,11 @@ mod macos_terminal;
 mod mascot;
 mod mcp;
 mod ngrok;
+mod palette;
 mod process_runner;
 mod server;
 mod startup;
 mod state;
-mod theme;
 mod workspace_router;
 mod workspace_tools;
 
@@ -30,6 +30,7 @@ use crossterm::{
 };
 use devtools::DevtoolsBridge;
 use mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines};
+use palette::{Palette, TUI_PALETTE};
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
@@ -326,7 +327,7 @@ fn mcp_url_reveal_seconds(remaining: Duration) -> u64 {
         .min(MCP_URL_REVEAL_DURATION.as_secs() as u128) as u64
 }
 
-fn reveal_button_span(label: &str, palette: &theme::Palette, hovered: bool) -> Span<'static> {
+fn reveal_button_span(label: &str, palette: &Palette, hovered: bool) -> Span<'static> {
     let style = if hovered {
         Style::default()
             .fg(palette.toast_fg)
@@ -424,8 +425,6 @@ fn localize_runtime_value(value: &str) -> String {
         "enabled" => "已啟用".into(),
         "disabled" => "已停用".into(),
         "not active" => "未啟用".into(),
-        "concise" => "簡潔".into(),
-        "neon" => "霓虹".into(),
         _ => value
             .replace("launch new browser instance", "啟動新的瀏覽器執行個體")
             .replace("Chromium (supported)", "Chromium（支援）")
@@ -491,7 +490,6 @@ fn localize_log_message(message: &str, ui_language: UiLanguage) -> String {
                 ),
                 ("UI language: ", "介面語言：", true),
                 ("Mode: ", "模式：", true),
-                ("Theme changed to ", "主題已切換為 ", true),
                 ("Tool mode: ", "工具模式：", true),
                 ("Widget detail mode: ", "Widget 詳細模式：", true),
                 (
@@ -876,7 +874,7 @@ fn usage_value_spans(value: &str, width: usize, base_color: Color) -> Vec<Span<'
 fn usage_line(
     frame: &UsageAnimationFrame,
     status_label: Span<'static>,
-    palette: &theme::Palette,
+    palette: &Palette,
     value_widths: &[usize; 5],
     ui_language: UiLanguage,
 ) -> Line<'static> {
@@ -953,7 +951,7 @@ fn flow_telemetry_line(
     request_count: u64,
     last_tool_call_ms: Option<u128>,
     now_millis: u128,
-    palette: &theme::Palette,
+    palette: &Palette,
     ui_language: UiLanguage,
 ) -> Line<'static> {
     let label_style = Style::default().fg(palette.muted_fg);
@@ -1180,7 +1178,7 @@ fn flow_phase_status_label(phase: &FlowPhaseView) -> Option<String> {
 fn flow_phase_lines(
     flow: Option<&FlowLane>,
     mode: ShowDetailMode,
-    palette: &theme::Palette,
+    palette: &Palette,
     status_style: Style,
     ui_language: UiLanguage,
     now_millis: u128,
@@ -1317,7 +1315,7 @@ fn should_show_connect_guide(app: &AppState, now_millis: u128) -> bool {
 fn flow_bootstrap_status_lines(
     app: &AppState,
     flow: &FlowLane,
-    palette: &theme::Palette,
+    palette: &Palette,
     area: Rect,
     now_millis: u128,
 ) -> Vec<Line<'static>> {
@@ -1719,11 +1717,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
 
-    let (startup_theme, startup_mascot) = {
-        let app = state.lock().await;
-        (app.current_theme(), app.mascot.clone())
-    };
-    startup::run_startup_intro(&mut terminal, startup_theme, &startup_mascot).await?;
+    let startup_mascot = state.lock().await.mascot.clone();
+    startup::run_startup_intro(&mut terminal, &startup_mascot).await?;
 
     let result = run_app(&mut terminal, state.clone()).await;
 
@@ -2018,12 +2013,9 @@ async fn run_app(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut selection = None;
     loop {
-        let (theme, language) = {
-            let app = state.lock().await;
-            (app.current_theme(), app.ui_language)
-        };
+        let language = state.lock().await.ui_language;
         let branch = selection.map(|(mode, started): (Mode, Instant)| (mode, started.elapsed()));
-        terminal.draw(|f| draw_mode_select(f, theme, language, branch))?;
+        terminal.draw(|f| draw_mode_select(f, language, branch))?;
         let poll = if branch.is_some_and(|(_, elapsed)| elapsed < STARTUP_BRANCH_DURATION) {
             Duration::from_millis(16)
         } else {
@@ -2113,9 +2105,9 @@ async fn run_chatgpt_connector_refresh_notice(
             }
         }
 
-        let (current_theme, current_ui_language, mcp_url) = {
+        let (current_ui_language, mcp_url) = {
             let app = state.lock().await;
-            (app.current_theme(), app.ui_language, app.public_mcp_url())
+            (app.ui_language, app.public_mcp_url())
         };
         let reveal_remaining = mcp_url_revealed_until
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
@@ -2128,17 +2120,16 @@ async fn run_chatgpt_connector_refresh_notice(
             .map(|(message, position, _)| (*message, *position));
         let mut mcp_url_click_area = Rect::default();
         terminal.draw(|f| {
-            draw_mode_select(f, current_theme, current_ui_language, None);
+            draw_mode_select(f, current_ui_language, None);
             mcp_url_click_area = chatgpt_connector_refresh_mcp_url_area(f.area());
             draw_chatgpt_connector_refresh_notice(
                 f,
-                current_theme,
                 current_ui_language,
                 mcp_url.as_deref(),
                 reveal_remaining,
             );
             if let Some((message, position)) = toast_ref {
-                render_toast(f, current_theme.palette, message, position);
+                render_toast(f, TUI_PALETTE, message, position);
             }
         })?;
 
@@ -2229,12 +2220,11 @@ fn chatgpt_connector_refresh_mcp_url_area(frame_area: Rect) -> Rect {
 
 fn draw_chatgpt_connector_refresh_notice(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
     mcp_url: Option<&str>,
     mcp_url_reveal_remaining: Option<Duration>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
     let area = chatgpt_connector_refresh_modal_area(f.area());
@@ -2449,7 +2439,7 @@ fn draw_chatgpt_connector_refresh_notice(
     );
 }
 
-fn draw_tui_header(f: &mut Frame, area: Rect, palette: &theme::Palette, title: &str) {
+fn draw_tui_header(f: &mut Frame, area: Rect, palette: &Palette, title: &str) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(palette.border_type)
@@ -2513,11 +2503,10 @@ const TUI_VERSION_LABEL: &str = concat!("CatDesk v", env!("CARGO_PKG_VERSION"));
 
 fn draw_mode_select(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     language: UiLanguage,
     selection: Option<(Mode, Duration)>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let area = f.area();
     let modes = startup_mode_labels(language);
     let widest_mode = modes
@@ -2557,7 +2546,7 @@ fn draw_mode_select(
         ..inner
     };
     if let Some((mode, elapsed)) = selection {
-        draw_startup_permissions(f, body, theme, language, mode, elapsed, side_by_side);
+        draw_startup_permissions(f, body, language, mode, elapsed, side_by_side);
     } else {
         let rows = body.height.min(modes.len() as u16);
         if rows > 0 {
@@ -2607,7 +2596,7 @@ fn startup_permission_labels(language: UiLanguage) -> [&'static str; 2] {
 fn draw_startup_footer(
     f: &mut Frame,
     area: Rect,
-    palette: &theme::Palette,
+    palette: &Palette,
     language: UiLanguage,
     selecting_permissions: bool,
 ) {
@@ -2657,7 +2646,7 @@ fn draw_startup_footer(
     draw_footer_version(f, row, palette, widest_shortcuts + 2);
 }
 
-fn draw_footer_version(f: &mut Frame, row: Rect, palette: &theme::Palette, reserved_left: usize) {
+fn draw_footer_version(f: &mut Frame, row: Rect, palette: &Palette, reserved_left: usize) {
     let width = terminal_cell_width(TUI_VERSION_LABEL);
     if usize::from(row.width) >= reserved_left + width {
         f.render_widget(
@@ -2673,7 +2662,6 @@ fn draw_footer_version(f: &mut Frame, row: Rect, palette: &theme::Palette, reser
 fn draw_startup_permissions(
     f: &mut Frame,
     area: Rect,
-    theme: &theme::ThemeDef,
     language: UiLanguage,
     mode: Mode,
     elapsed: Duration,
@@ -2683,7 +2671,7 @@ fn draw_startup_permissions(
         return;
     }
 
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let bright = Style::default()
         .fg(palette.primary_fg)
         .add_modifier(Modifier::BOLD);
@@ -2793,10 +2781,9 @@ async fn run_ngrok_auth_setup(
             }
         }
 
-        let (current_theme, current_ui_language, current_mode, browsers, selected_browser) = {
+        let (current_ui_language, current_mode, browsers, selected_browser) = {
             let app = state.lock().await;
             (
-                app.current_theme(),
                 app.ui_language,
                 app.mode,
                 app.detected_browsers.clone(),
@@ -2843,15 +2830,13 @@ async fn run_ngrok_auth_setup(
                     &browsers,
                     &supported_indices,
                     selected_supported_idx,
-                    current_theme,
                     current_ui_language,
                 );
             } else {
-                draw_mode_select(f, current_theme, current_ui_language, None);
+                draw_mode_select(f, current_ui_language, None);
             }
             draw_ngrok_auth_setup(
                 f,
-                current_theme,
                 current_ui_language,
                 anchor_area,
                 &config_path_text,
@@ -2859,7 +2844,7 @@ async fn run_ngrok_auth_setup(
                 error_message.as_deref(),
             );
             if let Some((message, pos)) = toast_ref {
-                render_toast(f, current_theme.palette, message, pos);
+                render_toast(f, TUI_PALETTE, message, pos);
             }
         })?;
 
@@ -2965,10 +2950,9 @@ async fn run_ngrok_domain_setup(
     let mut error_message: Option<String> = None;
 
     loop {
-        let (current_theme, current_ui_language, current_mode, browsers, selected_browser) = {
+        let (current_ui_language, current_mode, browsers, selected_browser) = {
             let app = state.lock().await;
             (
-                app.current_theme(),
                 app.ui_language,
                 app.mode,
                 app.detected_browsers.clone(),
@@ -3009,15 +2993,13 @@ async fn run_ngrok_domain_setup(
                     &browsers,
                     &supported_indices,
                     selected_supported_idx,
-                    current_theme,
                     current_ui_language,
                 );
             } else {
-                draw_mode_select(f, current_theme, current_ui_language, None);
+                draw_mode_select(f, current_ui_language, None);
             }
             draw_ngrok_domain_setup(
                 f,
-                current_theme,
                 current_ui_language,
                 anchor_area,
                 &input,
@@ -3116,13 +3098,12 @@ fn normalize_ngrok_domain_input(text: &str) -> String {
 
 fn draw_ngrok_domain_setup(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
     anchor_area: Rect,
     domain_value: &str,
     error_message: Option<&str>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
 
@@ -3269,14 +3250,13 @@ fn ngrok_auth_setup_copy_area(anchor_area: Rect) -> Rect {
 
 fn draw_ngrok_auth_setup(
     f: &mut Frame,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
     anchor_area: Rect,
     _config_path: &str,
     masked_value: &str,
     error_message: Option<&str>,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
 
@@ -3380,7 +3360,7 @@ fn draw_ngrok_auth_setup(
     f.render_widget(footer, modal_chunks[2]);
 }
 
-fn render_toast(f: &mut Frame, palette: theme::Palette, msg: &str, pos: (u16, u16)) {
+fn render_toast(f: &mut Frame, palette: Palette, msg: &str, pos: (u16, u16)) {
     let area = f.area();
     let (col, row) = pos;
     let label = format!(" {msg} ");
@@ -3403,7 +3383,7 @@ fn render_toast(f: &mut Frame, palette: theme::Palette, msg: &str, pos: (u16, u1
 mod tests {
     use super::state::{AppState, ToolMode, UiLanguage};
     use super::{
-        LogView, UsageAnimationState, draw_chatgpt_connector_refresh_notice, draw_mode_select,
+        LogView, TUI_PALETTE, UsageAnimationState, draw_chatgpt_connector_refresh_notice, draw_mode_select,
         draw_settings, draw_tui_header, draw_ui, export_logs_to_dir, key_is_clipboard_paste,
         localize_log_message, mask_mcp_path_in_log, normalize_ngrok_authtoken_input,
         pad_right_to_cell_width, parse_terminal_profile_choice, terminal_cell_width,
@@ -3435,11 +3415,10 @@ mod tests {
 
     #[test]
     fn mode_select_renders_english_and_traditional_chinese() {
-        let theme = super::theme::all()[0];
 
         let mut english = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
         english
-            .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, None))
+            .draw(|frame| draw_mode_select(frame, UiLanguage::English, None))
             .expect("draw english mode selection");
         let english_text = terminal_buffer_text(&english);
         assert!(english_text.lines().next().unwrap().contains("Select mode"));
@@ -3450,7 +3429,7 @@ mod tests {
 
         let mut chinese = Terminal::new(TestBackend::new(100, 24)).expect("create terminal");
         chinese
-            .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::TraditionalChinese, None))
+            .draw(|frame| draw_mode_select(frame, UiLanguage::TraditionalChinese, None))
             .expect("draw traditional chinese mode selection");
         let chinese_text = terminal_buffer_text(&chinese);
         let chinese_compact = chinese_text.replace(' ', "");
@@ -3488,13 +3467,11 @@ mod tests {
             StartupChoice::Back
         ));
 
-        let theme = super::theme::all()[0];
         let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
         terminal
             .draw(|frame| {
                 draw_mode_select(
                     frame,
-                    &theme,
                     UiLanguage::TraditionalChinese,
                     Some((Mode::Browser, STARTUP_BRANCH_DURATION * 5 / 8)),
                 )
@@ -3510,7 +3487,6 @@ mod tests {
             .draw(|frame| {
                 draw_mode_select(
                     frame,
-                    &theme,
                     UiLanguage::TraditionalChinese,
                     Some((Mode::Browser, STARTUP_BRANCH_DURATION)),
                 )
@@ -3538,7 +3514,6 @@ mod tests {
 
     #[test]
     fn permission_branch_keeps_the_selected_row_in_place() {
-        let theme = super::theme::all()[0];
         let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
         let mut row = None;
         let mut first_prefix = 0;
@@ -3552,7 +3527,6 @@ mod tests {
                 .draw(|frame| {
                     draw_mode_select(
                         frame,
-                        &theme,
                         UiLanguage::English,
                         Some((super::Mode::Computer, elapsed)),
                     )
@@ -3586,7 +3560,7 @@ mod tests {
             );
             for offset in [1, 2] {
                 let cell = &buffer[(7, current_row as u16 + offset)];
-                assert_eq!(cell.fg, theme.palette.muted_fg);
+                assert_eq!(cell.fg, TUI_PALETTE.muted_fg);
                 assert!(!cell.modifier.contains(super::Modifier::BOLD));
             }
             if !elapsed.is_zero() {
@@ -3612,7 +3586,6 @@ mod tests {
     #[test]
     fn startup_frame_fills_the_terminal_and_version_stays_in_place() {
         use super::{Mode, STARTUP_BRANCH_DURATION};
-        let theme = super::theme::all()[0];
         let version = format!("CatDesk v{}", env!("CARGO_PKG_VERSION"));
         for (width, height) in [(80, 6), (80, 24), (80, 42)] {
             let bottom = height - 1;
@@ -3621,7 +3594,7 @@ mod tests {
             for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal
-                    .draw(|frame| draw_mode_select(frame, &theme, language, None))
+                    .draw(|frame| draw_mode_select(frame, language, None))
                     .unwrap();
                 let initial = terminal.backend().buffer().clone();
                 let text = terminal_buffer_text(&terminal);
@@ -3634,7 +3607,7 @@ mod tests {
                 assert_eq!(terminal_cell_width(&footer[..x]), usize::from(version_x));
                 assert!(footer.contains("[s]"));
                 let version_cell = &initial[(version_x, footer_y)];
-                assert_eq!(version_cell.fg, theme.palette.muted_fg);
+                assert_eq!(version_cell.fg, TUI_PALETTE.muted_fg);
                 assert!(!version_cell.modifier.contains(super::Modifier::BOLD));
 
                 for mode in [Mode::Computer, Mode::Browser, Mode::Both] {
@@ -3645,7 +3618,7 @@ mod tests {
                     ] {
                         terminal
                             .draw(|frame| {
-                                draw_mode_select(frame, &theme, language, Some((mode, elapsed)))
+                                draw_mode_select(frame, language, Some((mode, elapsed)))
                             })
                             .unwrap();
                         let selected = terminal.backend().buffer();
@@ -3672,7 +3645,6 @@ mod tests {
     #[test]
     fn startup_narrow_footer_prioritizes_shortcuts_over_the_version() {
         use super::{Mode, STARTUP_BRANCH_DURATION};
-        let theme = super::theme::all()[0];
         for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
             for (width, height) in [(40, 12), (24, 8), (20, 6)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -3680,7 +3652,7 @@ mod tests {
                 for mode in [None, Some(Mode::Computer), Some(Mode::Browser), Some(Mode::Both)] {
                     let selection = mode.map(|mode| (mode, STARTUP_BRANCH_DURATION));
                     terminal
-                        .draw(|frame| draw_mode_select(frame, &theme, language, selection))
+                        .draw(|frame| draw_mode_select(frame, language, selection))
                         .unwrap();
                     let screen = terminal_buffer_text(&terminal);
                     assert!(!screen.contains("CatDesk v"), "{screen}");
@@ -3705,14 +3677,13 @@ mod tests {
     #[test]
     fn startup_choices_stay_near_the_top_at_different_heights() {
         use super::{Mode, STARTUP_BRANCH_DURATION};
-        let theme = super::theme::all()[0];
         let mut option_y = None;
         for height in [9, 24, 42] {
             let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
             for mode in [None, Some(Mode::Computer), Some(Mode::Browser), Some(Mode::Both)] {
                 let selection = mode.map(|mode| (mode, STARTUP_BRANCH_DURATION));
                 terminal
-                    .draw(|frame| draw_mode_select(frame, &theme, UiLanguage::English, selection))
+                    .draw(|frame| draw_mode_select(frame, UiLanguage::English, selection))
                     .unwrap();
                 let screen = terminal_buffer_text(&terminal);
                 let lines: Vec<_> = screen.lines().collect();
@@ -3734,48 +3705,41 @@ mod tests {
     }
 
     #[test]
-    fn settings_renders_traditional_chinese_theme_names_and_descriptions() {
-        let theme = super::theme::all()[0];
+    fn settings_starts_at_widget_options_without_appearance_choices() {
         let mut terminal = Terminal::new(TestBackend::new(140, 50)).expect("create terminal");
-        terminal
-            .draw(|frame| {
-                draw_settings(
-                    frame,
-                    &theme,
-                    super::ShowDetailMode::Expanded,
-                    super::WidgetCornerStyle::Rounded,
-                    UiLanguage::TraditionalChinese,
-                    false,
-                    false,
-                    false,
-                    "test-slug",
-                    None,
-                    &super::UsageTotals::default(),
-                    0,
-                    false,
-                    false,
-                )
-            })
-            .expect("draw traditional chinese settings");
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            terminal
+                .draw(|frame| {
+                    draw_settings(
+                        frame,
+                        super::ShowDetailMode::Expanded,
+                        super::WidgetCornerStyle::Rounded,
+                        language,
+                        false,
+                        false,
+                        false,
+                        "test-slug",
+                        None,
+                        &super::UsageTotals::default(),
+                        0,
+                        false,
+                        false,
+                    )
+                })
+                .expect("draw settings");
 
-        let text = terminal_buffer_text(&terminal).replace(' ', "");
-        for expected in [
-            "選擇主題",
-            "簡潔",
-            "黑／灰／白的極簡介面，減少色彩使用。",
-            "霓虹",
-            "賽博龐克粉紅點綴與霓虹高亮。",
-        ] {
-            assert!(
-                text.contains(expected),
-                "missing translated theme text: {expected}"
-            );
+            let text = terminal_buffer_text(&terminal);
+            assert!(text.contains(language.text("Choose a widget detail mode", "選擇 Widget 詳細程度")));
+            assert!(text.contains(language.text("Choose a widget corner style", "選擇 Widget 邊角樣式")));
+            assert!(text.contains(language.text("> [1] Disable", "> [1] 停用")), "{text}");
+            assert!(text.contains(language.text("[2] Expanded  [current]", "[2] 展開  [目前]")), "{text}");
+            assert!(!text.contains(language.text("Choose a theme", "選擇主題")), "{text}");
         }
     }
 
     #[test]
     fn flow_telemetry_renders_request_meta() {
-        let palette = super::theme::resolve("neon").palette;
+        let palette = TUI_PALETTE;
         let usage = super::state::UsageTotals {
             tool_input_tokens: 22,
             tool_output_tokens: 217,
@@ -3800,7 +3764,7 @@ mod tests {
 
     #[test]
     fn flow_telemetry_does_not_shift_when_values_gain_digits() {
-        let palette = super::theme::resolve("neon").palette;
+        let palette = TUI_PALETTE;
         let before = super::state::UsageTotals {
             tool_input_tokens: 9,
             tool_output_tokens: 99,
@@ -3843,7 +3807,7 @@ mod tests {
 
     #[test]
     fn usage_line_columns_do_not_shift_when_values_gain_digits() {
-        let palette = super::theme::resolve("neon").palette;
+        let palette = TUI_PALETTE;
         let before = super::UsageAnimationFrame {
             usage: super::state::UsageTotals {
                 tool_input_tokens: 9,
@@ -3894,7 +3858,7 @@ mod tests {
 
     #[test]
     fn reveal_button_uses_compact_normal_and_hover_styles() {
-        let palette = super::theme::resolve("neon").palette;
+        let palette = TUI_PALETTE;
 
         let normal = super::reveal_button_span("Click to reveal", &palette, false);
         assert_eq!(normal.content.as_ref(), " Click to reveal ");
@@ -4116,7 +4080,7 @@ mod tests {
                             assert_eq!(x + terminal_cell_width(&version), usize::from(width - 3));
                             assert_eq!(screen.matches(&version).count(), 1);
                             let cell = &terminal.backend().buffer()[(x as u16, footer_row)];
-                            assert_eq!(cell.fg, app.current_theme().palette.muted_fg);
+                            assert_eq!(cell.fg, TUI_PALETTE.muted_fg);
                             assert!(!cell.modifier.contains(super::Modifier::BOLD));
                         } else {
                             assert!(!screen.contains(&version), "{screen}");
@@ -4149,7 +4113,7 @@ mod tests {
         app.ngrok_url = Some("https://catdesk.invalid".into());
         app.mcp_slug = "demo".into();
         let url = app.public_mcp_url().unwrap();
-        let palette = app.current_theme().palette;
+        let palette = TUI_PALETTE;
         let revealed_logs = HashMap::new();
         let mut usage_animation = UsageAnimationState::default();
         let mut log_view = None;
@@ -4276,57 +4240,53 @@ mod tests {
             browser("Firefox", false, None),
             selected,
         ];
+        let palette = TUI_PALETTE;
         let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
-        for theme in super::theme::all() {
-            app.theme = theme.id.to_owned();
-            let palette = theme.palette;
-            for (mode, running, dot, status_color) in [
-                (Mode::Both, true, "●", super::Color::Rgb(115, 165, 135)),
-                (Mode::Computer, false, "○", palette.muted_fg),
-                (Mode::Browser, false, "○", super::Color::Rgb(188, 141, 94)),
+        for (mode, running, dot, status_color) in [
+            (Mode::Both, true, "●", super::Color::Rgb(115, 165, 135)),
+            (Mode::Computer, false, "○", palette.muted_fg),
+            (Mode::Browser, false, "○", super::Color::Rgb(188, 141, 94)),
+        ] {
+            app.mode = mode;
+            app.devtools_running = running;
+            terminal
+                .draw(|frame| {
+                    draw_ui(
+                        frame,
+                        &app,
+                        0,
+                        true,
+                        &mut None,
+                        None,
+                        None,
+                        false,
+                        &HashMap::new(),
+                        &mut UsageAnimationState::default(),
+                    )
+                })
+                .unwrap();
+            let screen = terminal_buffer_text(&terminal);
+            let (y, row) = screen.lines().enumerate().find(|(_, row)| row.contains("Browsers")).unwrap();
+            assert!(row.contains(&format!("{dot} Brave (127.0.0.1:9223)  Chrome  Firefox")), "{row}");
+            for obsolete in [
+                "DevTools", "Local browsers", "Remote dbg support", "Remote dbg active",
+                "Selected browser", "Selected target", "127.0.0.1:9222",
             ] {
-                app.mode = mode;
-                app.devtools_running = running;
-                terminal
-                    .draw(|frame| {
-                        draw_ui(
-                            frame,
-                            &app,
-                            0,
-                            true,
-                            &mut None,
-                            None,
-                            None,
-                            false,
-                            &HashMap::new(),
-                            &mut UsageAnimationState::default(),
-                        )
-                    })
-                    .unwrap();
-                let screen = terminal_buffer_text(&terminal);
-                let (y, row) = screen.lines().enumerate().find(|(_, row)| row.contains("Browsers")).unwrap();
-                assert!(row.contains(&format!("{dot} Brave (127.0.0.1:9223)  Chrome  Firefox")), "{row}");
-                for obsolete in [
-                    "DevTools", "Local browsers", "Remote dbg support", "Remote dbg active",
-                    "Selected browser", "Selected target", "127.0.0.1:9222",
-                ] {
-                    assert!(!screen.contains(obsolete), "{screen}");
-                }
-                for (label, color, dim) in [
-                    (dot, status_color, false),
-                    ("Brave", palette.primary_fg, false),
-                    ("Chrome", palette.muted_fg, false),
-                    ("Firefox", palette.muted_fg, true),
-                ] {
-                    let x = terminal_cell_width(&row[..row.find(label).unwrap()]);
-                    let cell = &terminal.backend().buffer()[(x as u16, y as u16)];
-                    assert_eq!(cell.fg, color, "{row}");
-                    assert_eq!(cell.modifier.contains(Modifier::DIM), dim, "{row}");
-                }
+                assert!(!screen.contains(obsolete), "{screen}");
+            }
+            for (label, color, dim) in [
+                (dot, status_color, false),
+                ("Brave", palette.primary_fg, false),
+                ("Chrome", palette.muted_fg, false),
+                ("Firefox", palette.muted_fg, true),
+            ] {
+                let x = terminal_cell_width(&row[..row.find(label).unwrap()]);
+                let cell = &terminal.backend().buffer()[(x as u16, y as u16)];
+                assert_eq!(cell.fg, color, "{row}");
+                assert_eq!(cell.modifier.contains(Modifier::DIM), dim, "{row}");
             }
         }
 
-        let palette = app.current_theme().palette;
         let compact = super::status_browsers_line(&app, &palette, 38, super::Style::default());
         let text: String = compact.spans.iter().map(|span| span.content.as_ref()).collect();
         assert!(compact.width() <= 38, "{text}");
@@ -4355,7 +4315,7 @@ mod tests {
             "/tmp/fake-peer-account/fake-peer-token/Docs",
             "/tmp/fake-peer-account/fake-peer-session/We\x1b\u{202e}b",
         ];
-        let palette = app.current_theme().palette;
+        let palette = TUI_PALETTE;
         let render = |terminal: &mut Terminal<TestBackend>, app: &AppState, reveal: bool| {
             let mut log_view = None;
             let mut usage_animation = UsageAnimationState::default();
@@ -4602,7 +4562,7 @@ mod tests {
         motion.end_cells = super::FLOW_ROW_CELLS;
         motion.ends_ms = motion.started_ms + 30_000;
 
-        let palette = app.current_theme().palette;
+        let palette = TUI_PALETTE;
         for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
             app.ui_language = language;
             for (width, height) in [(44, 24), (80, 24), (266, 53)] {
@@ -4812,7 +4772,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let app =
             AppState::new_for_test(3201, "/tmp/Local".into(), workspace.join("config.toml")).unwrap();
-        let palette = app.current_theme().palette;
+        let palette = TUI_PALETTE;
         let mut dashboard = DashboardRouting::for_test(&["/tmp/Local", "/tmp/Other"]);
         dashboard.workspaces[0].local = true;
         dashboard.workspaces[0].sessions.push(DashboardSession {
@@ -4876,7 +4836,7 @@ mod tests {
         let local = std::env::temp_dir().join(format!("catdesk-symmetric-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&local).unwrap();
         let app = AppState::new_for_test(3201, "/tmp/w1".into(), local.join("config.toml")).unwrap();
-        let palette = app.current_theme().palette;
+        let palette = TUI_PALETTE;
 
         for count in [2, 4] {
             let dashboard = DashboardRouting {
@@ -4938,7 +4898,7 @@ mod tests {
             for width in [38, 74, 260] {
                 let lines = super::dashboard_routed_lanes(
                     &app,
-                    &app.current_theme().palette,
+                    &TUI_PALETTE,
                     Rect::new(0, 0, width, 14),
                     Some(&dashboard),
                     None,
@@ -4987,7 +4947,7 @@ mod tests {
         };
         let lines = super::dashboard_routed_lanes(
             &app,
-            &app.current_theme().palette,
+            &TUI_PALETTE,
             Rect::new(0, 0, 28, 12),
             Some(&dashboard),
             None,
@@ -5001,7 +4961,7 @@ mod tests {
         assert!(text.contains("+2"), "{text}");
 
         let wide: Vec<String> = super::dashboard_routed_lanes(
-            &app, &app.current_theme().palette, Rect::new(0, 0, 260, 14), Some(&dashboard), None,
+            &app, &TUI_PALETTE, Rect::new(0, 0, 260, 14), Some(&dashboard), None,
         )
         .iter()
         .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
@@ -5363,7 +5323,6 @@ mod tests {
         let zh = UiLanguage::TraditionalChinese;
         for (english, expected) in [
             ("Mode: Both", "模式：兩者"),
-            ("Theme changed to neon", "主題已切換為 霓虹"),
             ("Tool mode: Read-only", "工具模式：唯讀"),
             ("Widget detail mode: Expanded", "Widget 詳細模式：展開"),
             (
@@ -5442,13 +5401,11 @@ mod tests {
     fn connector_refresh_notice_explains_remove_and_readd_flow() {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).expect("create test terminal");
-        let theme = super::theme::all()[0];
 
         terminal
             .draw(|frame| {
                 draw_chatgpt_connector_refresh_notice(
                     frame,
-                    &theme,
                     UiLanguage::English,
                     Some("https://example.ngrok.app/secret/mcp"),
                     None,
@@ -5488,13 +5445,11 @@ mod tests {
     #[test]
     fn connector_refresh_notice_renders_traditional_chinese() {
         let mut terminal = Terminal::new(TestBackend::new(120, 28)).expect("create terminal");
-        let theme = super::theme::all()[0];
 
         terminal
             .draw(|frame| {
                 draw_chatgpt_connector_refresh_notice(
                     frame,
-                    &theme,
                     UiLanguage::TraditionalChinese,
                     Some("https://example.ngrok.app/secret/mcp"),
                     None,
@@ -5529,14 +5484,12 @@ mod tests {
     fn connector_refresh_notice_reveals_mcp_url_with_same_security_ui() {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).expect("create test terminal");
-        let theme = super::theme::all()[0];
         let url = "https://example.ngrok.app/secret/mcp";
 
         terminal
             .draw(|frame| {
                 draw_chatgpt_connector_refresh_notice(
                     frame,
-                    &theme,
                     UiLanguage::English,
                     Some(url),
                     Some(std::time::Duration::from_secs(10)),
@@ -5561,7 +5514,7 @@ mod tests {
 
     #[test]
     fn bootstrap_phase_lines_follow_widget_detail_mode() {
-        let palette = super::theme::all()[0].palette;
+        let palette = TUI_PALETTE;
         let status_style = ratatui::style::Style::default();
 
         let disabled = super::flow_phase_lines(
@@ -5596,7 +5549,7 @@ mod tests {
 
     #[test]
     fn bootstrap_phase_lines_render_traditional_chinese() {
-        let palette = super::theme::all()[0].palette;
+        let palette = TUI_PALETTE;
         let lines = super::flow_phase_lines(
             None,
             super::ShowDetailMode::Expanded,
@@ -5619,7 +5572,7 @@ mod tests {
     fn tui_header_places_package_version_at_top_right() {
         let backend = TestBackend::new(60, 3);
         let mut terminal = Terminal::new(backend).expect("create test terminal");
-        let palette = super::theme::all()[0].palette;
+        let palette = TUI_PALETTE;
 
         terminal
             .draw(|frame| draw_tui_header(frame, frame.area(), &palette, "CatDesk"))
@@ -5655,7 +5608,7 @@ fn draw_workspace_selection_modal(
     pending: &workspace_router::PendingSessionSelection,
     selected: usize,
 ) {
-    let palette = app.current_theme().palette;
+    let palette = TUI_PALETTE;
     let modal_bg = Color::Rgb(34, 38, 47);
     let modal_fg = Color::Rgb(232, 236, 242);
     let height = (pending.workspaces.len() as u16 + 7).clamp(9, 22);
@@ -5777,7 +5730,6 @@ async fn run_settings(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     state: SharedState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let themes = theme::all();
     let show_detail_modes = ShowDetailMode::all();
     let widget_corner_styles = WidgetCornerStyle::all();
     let mut current_widget_corner_style = load_app_config()
@@ -5785,15 +5737,13 @@ async fn run_settings(
         .unwrap_or_default();
     let mut confirm_reset_token_billing = false;
     let mut confirm_disable_sandbox = false;
-    let mut selected_row = {
-        let app = state.lock().await;
-        themes.iter().position(|t| t.id == app.theme).unwrap_or(0)
-    };
-    let total_rows = themes.len() + show_detail_modes.len() + widget_corner_styles.len() + 6;
+    let mut selected_row = 0;
+    let detail_mode_end = show_detail_modes.len();
+    let corner_end = detail_mode_end + widget_corner_styles.len();
+    let total_rows = corner_end + 6;
 
     loop {
         let (
-            current_theme,
             current_show_detail_mode,
             current_ui_language,
             usage_totals,
@@ -5805,7 +5755,6 @@ async fn run_settings(
         ) = {
             let app = state.lock().await;
             (
-                app.current_theme(),
                 app.show_detail_mode,
                 app.ui_language,
                 app.all_time_usage_totals(),
@@ -5819,7 +5768,6 @@ async fn run_settings(
         terminal.draw(|f| {
             draw_settings(
                 f,
-                current_theme,
                 current_show_detail_mode,
                 current_widget_corner_style,
                 current_ui_language,
@@ -5858,8 +5806,7 @@ async fn run_settings(
                         confirm_reset_token_billing = false;
                         // Changing the connector identity while other workers
                         // are live would desynchronize their URLs and the router.
-                        let config_identity_row =
-                            themes.len() + show_detail_modes.len() + widget_corner_styles.len() + 4;
+                        let config_identity_row = corner_end + 4;
                         let connector_change_blocked = if selected_row == config_identity_row
                             || selected_row == config_identity_row + 1
                         {
@@ -5873,133 +5820,117 @@ async fn run_settings(
                             false
                         };
                         let mut app = state.lock().await;
-                        if selected_row < themes.len() {
-                            let picked = themes[selected_row];
-                            if app.theme != picked.id {
-                                app.theme = picked.id.to_string();
-                                app.log("INFO", format!("Theme changed to {}", picked.label));
+                        if selected_row < detail_mode_end {
+                            let picked = show_detail_modes[selected_row];
+                            if app.show_detail_mode != picked {
+                                app.show_detail_mode = picked;
+                                app.log(
+                                    "INFO",
+                                    format!("Widget detail mode: {}", picked.label()),
+                                );
                                 app.persist_state_with_log();
                             }
-                        } else {
-                            let detail_mode_start = themes.len();
-                            let detail_mode_end = detail_mode_start + show_detail_modes.len();
-
-                            if selected_row < detail_mode_end {
-                                let picked = show_detail_modes[selected_row - detail_mode_start];
-                                if app.show_detail_mode != picked {
-                                    app.show_detail_mode = picked;
-                                    app.log(
-                                        "INFO",
-                                        format!("Widget detail mode: {}", picked.label()),
-                                    );
-                                    app.persist_state_with_log();
+                        } else if selected_row < corner_end {
+                            let picked = widget_corner_styles[selected_row - detail_mode_end];
+                            if current_widget_corner_style != picked {
+                                match save_widget_corner_style(picked) {
+                                    Ok(_) => {
+                                        current_widget_corner_style = picked;
+                                        app.log(
+                                            "INFO",
+                                            format!(
+                                                "Widget corner style: {}",
+                                                picked.label_for(current_ui_language)
+                                            ),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        app.log(
+                                            "ERROR",
+                                            format!(
+                                                "Failed to save widget corner style: {error}"
+                                            ),
+                                        );
+                                    }
                                 }
+                            }
+                        } else if selected_row == corner_end {
+                            if app.sandbox_enabled && !confirm_disable_sandbox {
+                                confirm_disable_sandbox = true;
+                                continue;
+                            }
+                            app.sandbox_enabled = !app.sandbox_enabled;
+                            let enabled = app.sandbox_enabled;
+                            app.log(
+                                "INFO",
+                                format!(
+                                    "Command sandbox: {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                            );
+                            app.persist_state_with_log();
+                            confirm_disable_sandbox = false;
+                        } else if selected_row == corner_end + 1 {
+                            app.set_catdesk_as_co_author = !app.set_catdesk_as_co_author;
+                            let enabled = app.set_catdesk_as_co_author;
+                            app.log(
+                                "INFO",
+                                format!(
+                                    "Set CatDesk as co-author: {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                            );
+                            app.persist_state_with_log();
+                        } else if selected_row == corner_end + 2 {
+                            app.handoff_enabled = !app.handoff_enabled;
+                            let enabled = app.handoff_enabled;
+                            app.log(
+                                "INFO",
+                                format!(
+                                    "Library handoff: {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ),
+                            );
+                            app.persist_state_with_log();
+                        } else if selected_row == corner_end + 3 {
+                            // Keep existing slug, do nothing
+                        } else if selected_row == corner_end + 4 {
+                            if connector_change_blocked {
+                                app.log("WARN", "Stop all other CatDesk workspaces before changing the MCP slug or ngrok domain.".into());
                             } else {
-                                let corner_start = detail_mode_end;
-                                let corner_end = corner_start + widget_corner_styles.len();
-                                if selected_row < corner_end {
-                                    let picked = widget_corner_styles[selected_row - corner_start];
-                                    if current_widget_corner_style != picked {
-                                        match save_widget_corner_style(picked) {
-                                            Ok(_) => {
-                                                current_widget_corner_style = picked;
-                                                app.log(
-                                                    "INFO",
-                                                    format!(
-                                                        "Widget corner style: {}",
-                                                        picked.label_for(current_ui_language)
-                                                    ),
-                                                );
-                                            }
-                                            Err(error) => {
-                                                app.log(
-                                                    "ERROR",
-                                                    format!(
-                                                        "Failed to save widget corner style: {error}"
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else if selected_row == corner_end {
-                                    if app.sandbox_enabled && !confirm_disable_sandbox {
-                                        confirm_disable_sandbox = true;
-                                        continue;
-                                    }
-                                    app.sandbox_enabled = !app.sandbox_enabled;
-                                    let enabled = app.sandbox_enabled;
-                                    app.log(
-                                        "INFO",
-                                        format!(
-                                            "Command sandbox: {}",
-                                            if enabled { "enabled" } else { "disabled" }
-                                        ),
-                                    );
-                                    app.persist_state_with_log();
-                                    confirm_disable_sandbox = false;
-                                } else if selected_row == corner_end + 1 {
-                                    app.set_catdesk_as_co_author = !app.set_catdesk_as_co_author;
-                                    let enabled = app.set_catdesk_as_co_author;
-                                    app.log(
-                                        "INFO",
-                                        format!(
-                                            "Set CatDesk as co-author: {}",
-                                            if enabled { "enabled" } else { "disabled" }
-                                        ),
-                                    );
-                                    app.persist_state_with_log();
-                                } else if selected_row == corner_end + 2 {
-                                    app.handoff_enabled = !app.handoff_enabled;
-                                    let enabled = app.handoff_enabled;
-                                    app.log(
-                                        "INFO",
-                                        format!(
-                                            "Library handoff: {}",
-                                            if enabled { "enabled" } else { "disabled" }
-                                        ),
-                                    );
-                                    app.persist_state_with_log();
-                                } else if selected_row == corner_end + 3 {
-                                    // Keep existing slug, do nothing
-                                } else if selected_row == corner_end + 4 {
-                                    if connector_change_blocked {
-                                        app.log("WARN", "Stop all other CatDesk workspaces before changing the MCP slug or ngrok domain.".into());
-                                    } else {
-                                        app.regenerate_mcp_slug();
-                                        app.log("INFO", "Generated new random MCP slug".into());
-                                        app.persist_state_with_log();
-                                    }
-                                } else if selected_row == corner_end + 5 {
-                                    if connector_change_blocked {
-                                        app.log("WARN", "Stop all other CatDesk workspaces before changing the MCP slug or ngrok domain.".into());
-                                        continue;
-                                    }
-                                    let current_domain =
-                                        app.ngrok_domain.clone().unwrap_or_default();
-                                    drop(app);
-                                    if let Some(new_domain) = run_prompt(
-                                        terminal,
-                                        current_ui_language.text(
-                                            "Enter ngrok static domain (with/without https://, empty to clear):",
-                                            "輸入 ngrok 固定網域（可含或不含 https://，留空可清除）：",
-                                        ),
-                                        &current_domain,
-                                    )
-                                    .await?
-                                    {
-                                        let mut cleaned = new_domain.trim();
-                                        if let Some(stripped) = cleaned.strip_prefix("https://") {
-                                            cleaned = stripped;
-                                        } else if let Some(stripped) = cleaned.strip_prefix("http://") {
-                                            cleaned = stripped;
-                                        }
-                                        cleaned = cleaned.trim_end_matches('/');
-                                        let mut app = state.lock().await;
-                                        app.ngrok_domain = if cleaned.is_empty() { None } else { Some(cleaned.to_string()) };
-                                        app.log("INFO", "Updated ngrok static domain".into());
-                                        app.persist_state_with_log();
-                                    }
+                                app.regenerate_mcp_slug();
+                                app.log("INFO", "Generated new random MCP slug".into());
+                                app.persist_state_with_log();
+                            }
+                        } else if selected_row == corner_end + 5 {
+                            if connector_change_blocked {
+                                app.log("WARN", "Stop all other CatDesk workspaces before changing the MCP slug or ngrok domain.".into());
+                                continue;
+                            }
+                            let current_domain =
+                                app.ngrok_domain.clone().unwrap_or_default();
+                            drop(app);
+                            if let Some(new_domain) = run_prompt(
+                                terminal,
+                                current_ui_language.text(
+                                    "Enter ngrok static domain (with/without https://, empty to clear):",
+                                    "輸入 ngrok 固定網域（可含或不含 https://，留空可清除）：",
+                                ),
+                                &current_domain,
+                            )
+                            .await?
+                            {
+                                let mut cleaned = new_domain.trim();
+                                if let Some(stripped) = cleaned.strip_prefix("https://") {
+                                    cleaned = stripped;
+                                } else if let Some(stripped) = cleaned.strip_prefix("http://") {
+                                    cleaned = stripped;
                                 }
+                                cleaned = cleaned.trim_end_matches('/');
+                                let mut app = state.lock().await;
+                                app.ngrok_domain = if cleaned.is_empty() { None } else { Some(cleaned.to_string()) };
+                                app.log("INFO", "Updated ngrok static domain".into());
+                                app.persist_state_with_log();
                             }
                         }
                     }
@@ -6027,8 +5958,6 @@ async fn run_settings(
 
 fn draw_settings(
     f: &mut Frame,
-    current_theme: &theme::ThemeDef,
-
     current_show_detail_mode: ShowDetailMode,
     current_widget_corner_style: WidgetCornerStyle,
     ui_language: UiLanguage,
@@ -6042,10 +5971,9 @@ fn draw_settings(
     confirm_reset_token_billing: bool,
     confirm_disable_sandbox: bool,
 ) {
-    let themes = theme::all();
     let show_detail_modes = ShowDetailMode::all();
     let widget_corner_styles = WidgetCornerStyle::all();
-    let palette = current_theme.palette;
+    let palette = TUI_PALETTE;
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -6062,61 +5990,14 @@ fn draw_settings(
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            ui_language.text("  Choose a theme", "  選擇主題"),
+            ui_language.text("  Choose a widget detail mode", "  選擇 Widget 詳細程度"),
             Style::default()
                 .fg(palette.title_fg)
                 .add_modifier(Modifier::BOLD),
         )),
     ];
-    for (idx, theme) in themes.iter().enumerate() {
-        let selected = idx == selected_row;
-        let marker = if selected { ">" } else { " " };
-        let name_style = if selected {
-            Style::default()
-                .fg(palette.key_fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.primary_fg)
-        };
-        lines.push(Line::from(""));
-        if selected {
-            selected_line_idx = lines.len();
-        }
-        let mut spans = vec![Span::styled(
-            format!(
-                " {} [{}] {}",
-                marker,
-                idx + 1,
-                theme.label_for(ui_language.is_traditional_chinese())
-            ),
-            name_style,
-        )];
-        if theme.id == current_theme.id {
-            spans.push(Span::styled(
-                ui_language.text("  [current]", "  [目前]"),
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.push(Line::from(spans));
-        lines.push(Line::from(vec![Span::styled(
-            format!(
-                "     {}",
-                theme.description_for(ui_language.is_traditional_chinese())
-            ),
-            Style::default().fg(palette.muted_fg),
-        )]));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![Span::styled(
-        ui_language.text("  Choose a widget detail mode", "  選擇 Widget 詳細程度"),
-        Style::default()
-            .fg(palette.title_fg)
-            .add_modifier(Modifier::BOLD),
-    )]));
     for (idx, detail_mode) in show_detail_modes.iter().enumerate() {
-        let row_idx = themes.len() + idx;
+        let row_idx = idx;
         let selected = row_idx == selected_row;
         let marker = if selected { ">" } else { " " };
         let name_style = if selected {
@@ -6154,7 +6035,7 @@ fn draw_settings(
         )]));
     }
 
-    let widget_corner_start = themes.len() + show_detail_modes.len();
+    let widget_corner_start = show_detail_modes.len();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
         ui_language.text("  Choose a widget corner style", "  選擇 Widget 邊角樣式"),
@@ -6544,7 +6425,7 @@ fn draw_settings(
 
     let body = Paragraph::new(lines).scroll((scroll_y, 0)).block(
         Block::default()
-            .title(ui_language.text(" Theme, Tool Mode & Billing ", " 主題、工具模式與計費 "))
+            .title(ui_language.text(" Preferences & Billing ", " 偏好與計費 "))
             .borders(Borders::ALL)
             .border_type(palette.border_type)
             .border_style(Style::default().fg(palette.border_fg)),
@@ -6654,17 +6535,13 @@ async fn run_browser_select(
             selected_supported_idx = 0;
         }
 
-        let (current_theme, current_ui_language) = {
-            let app = state.lock().await;
-            (app.current_theme(), app.ui_language)
-        };
+        let current_ui_language = state.lock().await.ui_language;
         terminal.draw(|f| {
             draw_browser_select(
                 f,
                 &browsers,
                 &supported_indices,
                 selected_supported_idx,
-                current_theme,
                 current_ui_language,
             )
         })?;
@@ -6757,10 +6634,9 @@ fn draw_browser_select(
     browsers: &[browser::DetectedBrowser],
     supported_indices: &[usize],
     selected_supported_idx: usize,
-    theme: &theme::ThemeDef,
     ui_language: UiLanguage,
 ) {
-    let palette = theme.palette;
+    let palette = TUI_PALETTE;
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -7440,7 +7316,7 @@ async fn run_tui(
                 }
 
                 if let Some(((c0, r0), (c1, r1))) = selection.range() {
-                    let palette = app.current_theme().palette;
+                    let palette = TUI_PALETTE;
                     let area = f.area();
                     for row in r0..=r1 {
                         if row >= area.height {
@@ -7846,7 +7722,7 @@ fn status_choices_line<T: PartialEq>(
     label: Span<'static>,
     choices: impl IntoIterator<Item = (T, &'static str)>,
     selected: T,
-    palette: &theme::Palette,
+    palette: &Palette,
 ) -> Line<'static> {
     let active = Style::default().fg(palette.primary_fg);
     let inactive = Style::default().fg(palette.muted_fg);
@@ -7865,7 +7741,7 @@ fn status_choices_line<T: PartialEq>(
 
 fn status_browsers_line(
     app: &AppState,
-    palette: &theme::Palette,
+    palette: &Palette,
     status_width: usize,
     label_style: Style,
 ) -> Line<'static> {
@@ -7894,7 +7770,7 @@ fn status_browsers_line(
         .iter()
         .map(|browser| gap + terminal_cell_width(&browser.name))
         .sum();
-    // Preserve the status colors even under monochrome themes.
+    // Keep the status dot readable against the subdued terminal palette.
     let (dot, dot_color) = if app.devtools_running {
         ("●", Color::Rgb(115, 165, 135))
     } else if app.mode.browser_enabled() {
@@ -7952,7 +7828,7 @@ fn dashboard_link_label(
     short: &'static str,
     status: Option<bool>,
     cells: usize,
-    palette: &theme::Palette,
+    palette: &Palette,
 ) -> Span<'static> {
     let label = if terminal_cell_width(name) + 2 <= cells {
         name
@@ -8042,7 +7918,7 @@ fn dashboard_session_color(key: workspace_router::DashboardSessionKey) -> Color 
 
 fn dashboard_routed_lanes(
     app: &AppState,
-    palette: &theme::Palette,
+    palette: &Palette,
     area: Rect,
     dashboard: Option<&workspace_router::DashboardRouting>,
     motion: Option<DashboardMotion>,
@@ -8238,7 +8114,7 @@ fn dashboard_routed_lanes(
 
 fn dashboard_topology_lines(
     app: &AppState,
-    palette: &theme::Palette,
+    palette: &Palette,
     area: Rect,
     progress: Option<DashboardMotion>,
 ) -> Vec<Line<'static>> {
@@ -8294,7 +8170,7 @@ fn draw_ui(
     log_secret_revealed_until: &HashMap<u64, Instant>,
     usage_animation: &mut UsageAnimationState,
 ) {
-    let palette = app.current_theme().palette;
+    let palette = TUI_PALETTE;
     let ui_language = app.ui_language;
     let area = f.area();
     let now_millis = SystemTime::now()
@@ -8909,7 +8785,7 @@ fn draw_ui(
 fn draw_dashboard_footer(
     f: &mut Frame,
     area: Rect,
-    palette: &theme::Palette,
+    palette: &Palette,
     language: UiLanguage,
 ) {
     if area.width == 0 || area.height == 0 {
