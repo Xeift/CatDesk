@@ -4352,9 +4352,12 @@ async fn post_mcp_inner(
 
     let request_summary = summarize_request(&body);
     let request_flow_event = request_flow_label(&body);
+    let dashboard_session =
+        workspace_router::session_id_from_request(&body).map(workspace_router::dashboard_session_key);
 
     let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
         flow_id: STATELESS_FLOW_ID.to_string(),
+        dashboard_session,
         events: vec![request_flow_event.clone()],
         direction: FlowDirection::Forward,
     });
@@ -4422,6 +4425,7 @@ async fn post_mcp_inner(
     if let Some(response) = route_workspace_tool_call(&s, &body, &body_bytes, headers).await {
         let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
             flow_id: STATELESS_FLOW_ID.to_string(),
+            dashboard_session,
             events: vec![request_flow_event],
             direction: FlowDirection::Backward,
         });
@@ -4533,6 +4537,7 @@ async fn post_mcp_inner(
 
         let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
             flow_id: STATELESS_FLOW_ID.to_string(),
+            dashboard_session,
             events: vec![request_flow_event.clone()],
             direction: FlowDirection::Backward,
         });

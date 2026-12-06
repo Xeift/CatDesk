@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self};
 use std::io::{self, Read, Write};
@@ -27,6 +28,75 @@ pub struct WorkspaceRegistration {
     pub workspace: String,
     pub port: u16,
     pub pid: u32,
+}
+
+// A local UI snapshot, not part of the registry format or the MCP API.
+#[derive(Default)]
+pub(crate) struct DashboardRouting {
+    pub(crate) workspaces: Vec<DashboardWorkspace>,
+}
+
+impl DashboardRouting {
+    pub(crate) fn sessions(&self) -> impl Iterator<Item = &DashboardSession> {
+        self.workspaces.iter().flat_map(|workspace| &workspace.sessions)
+    }
+}
+
+pub(crate) type DashboardSessionKey = [u8; 32];
+
+pub(crate) fn dashboard_session_key(id: &str) -> DashboardSessionKey {
+    Sha256::digest(id.as_bytes()).into()
+}
+
+pub(crate) struct DashboardSession {
+    pub(crate) key: DashboardSessionKey,
+    pub(crate) label: String,
+}
+
+pub(crate) struct DashboardWorkspace {
+    pub(crate) name: Option<String>,
+    pub(crate) local: bool,
+    pub(crate) sessions: Vec<DashboardSession>,
+}
+
+pub(crate) fn dashboard_workspace_name(workspace: &str) -> Option<String> {
+    let path = Path::new(workspace);
+    // A workspace at the home-directory level may be named for the user.
+    if path.parent().and_then(Path::file_name).is_some_and(|parent| {
+        parent == "home" || parent == "Users" || parent == "Documents and Settings"
+    }) {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy();
+    let clean: String = name
+        .chars()
+        .filter(|&ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '/' | '\\' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let name = clean.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(test)]
+impl DashboardRouting {
+    pub(crate) fn for_test(workspaces: &[&str]) -> Self {
+        Self {
+            workspaces: workspaces
+                .iter()
+                .map(|workspace| DashboardWorkspace {
+                    name: dashboard_workspace_name(workspace),
+                    local: false,
+                    sessions: Vec::new(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,9 +551,9 @@ pub fn register_router_client(workspace_root: &str) -> io::Result<RouterClientGu
     })
 }
 
-pub fn touch_router_client(workspace_root: &str) -> io::Result<()> {
+pub(crate) fn touch_router_client(workspace_root: &str) -> io::Result<DashboardRouting> {
     let path = registry_path()?;
-    let _lock = acquire_registry_lock(&path)?;
+    let lock = acquire_registry_lock(&path)?;
     let mut registry = load_registry(&path)?;
     prune_stale_router_clients(&mut registry);
     let workspace =
@@ -503,7 +573,91 @@ pub fn touch_router_client(workspace_root: &str) -> io::Result<()> {
     } else {
         registry.router_clients.push(client);
     }
-    save_registry(&path, &registry)
+    save_registry(&path, &registry)?;
+    drop(lock);
+    Ok(dashboard_routing(&registry, &workspace))
+}
+
+// The caller has already pruned expired heartbeats. Match the real canonical
+// workspace and process, not the display name. This does not probe any worker.
+fn dashboard_routing(registry: &WorkspaceRegistry, workspace: &str) -> DashboardRouting {
+    let workers: Vec<_> = registry
+        .workspaces
+        .iter()
+        .filter(|worker| {
+            registry.router_clients.iter().any(|client| {
+                client.workspace == worker.workspace && client.pid == worker.pid
+            })
+        })
+        .map(|worker| worker.workspace.as_str())
+        .collect();
+    let mut dashboard = DashboardRouting::default();
+    let indices: BTreeMap<_, _> = workers
+        .iter()
+        .enumerate()
+        .map(|(index, worker)| (*worker, index))
+        .collect();
+    dashboard.workspaces = workers
+        .iter()
+        .map(|worker| DashboardWorkspace {
+            name: dashboard_workspace_name(worker),
+            local: *worker == workspace,
+            sessions: Vec::new(),
+        })
+        .collect();
+    let bound: Vec<_> = registry
+        .session_bindings
+        .iter()
+        .filter_map(|(id, binding)| {
+            let index = *indices.get(binding.workspace.as_str())?;
+            Some((id.as_str(), index))
+        })
+        .collect();
+    let labels = dashboard_session_labels(bound.iter().map(|(id, _)| *id));
+    for ((id, index), label) in bound.into_iter().zip(labels) {
+        dashboard.workspaces[index].sessions.push(DashboardSession {
+            key: dashboard_session_key(id),
+            label,
+        });
+    }
+    dashboard.workspaces.sort_by_key(|worker| !worker.local);
+    dashboard
+}
+
+fn dashboard_session_labels<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    const MIN_PREFIX: usize = 6;
+    let mut keys: Vec<_> = ids
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let payload = id.strip_prefix("v1/").filter(|body| !body.is_empty());
+            // Escape terminal control characters before a label reaches the UI.
+            let mut chars: Vec<_> = payload.unwrap_or(id).escape_default().collect();
+            let minimum = chars.len().min(MIN_PREFIX);
+            if payload.is_some() {
+                // Only reached if a versioned and unversioned ID share the
+                // entire payload. Escaped payloads themselves are ASCII.
+                chars.extend(['·', 'v', '1']);
+            }
+            (chars, minimum, index)
+        })
+        .collect();
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut labels = vec![String::new(); keys.len()];
+    for (i, (key, minimum, index)) in keys.iter().enumerate() {
+        // In sorted order the longest shared prefix is with an adjacent ID.
+        let shared = |other: usize| {
+            key.iter()
+                .zip(&keys[other].0)
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let before = i.checked_sub(1).map_or(0, shared);
+        let after = if i + 1 < keys.len() { shared(i + 1) } else { 0 };
+        let length = (before.max(after) + 1).max(*minimum).min(key.len());
+        labels[*index] = key.iter().take(length).collect();
+    }
+    labels
 }
 
 pub fn unregister_router_client(workspace_root: &str) -> io::Result<()> {
@@ -1344,6 +1498,80 @@ mod tests {
         let registry = load_registry(&path).unwrap();
         assert_eq!(registry.session_bindings.len(), 2);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn dashboard_routing_lists_bound_sessions_of_registered_workers_with_fresh_heartbeats() {
+        let mine = "/tmp/current/Project";
+        let same_name = "/tmp/peer-private-account/peer-private-token/Project";
+        let controls = "/tmp/peer-private-account/Do\x1bc\u{202e}s";
+        let expired = "/tmp/expired/Stale";
+        let different_pid = "/tmp/wrong/Process";
+        let standalone = "/tmp/standalone/Independent";
+        let mut registry = WorkspaceRegistry {
+            workspaces: [mine, same_name, controls, expired, different_pid, standalone]
+                .into_iter()
+                .enumerate()
+                .map(|(index, workspace)| WorkspaceRegistration {
+                    workspace: workspace.into(),
+                    port: WORKER_PORT_START + index as u16,
+                    pid: index as u32 + 1,
+                })
+                .collect(),
+            router_clients: [mine, same_name, controls, expired, different_pid]
+                .into_iter()
+                .enumerate()
+                .map(|(index, workspace)| RouterClient {
+                    workspace: workspace.into(),
+                    pid: if workspace == different_pid { 100 } else { index as u32 + 1 },
+                    last_seen_ms: if workspace == expired { 0 } else { now_millis() },
+                })
+                .collect(),
+            ..WorkspaceRegistry::default()
+        };
+        for (id, workspace) in [
+            ("v1/abcdefLocalOnly", mine),
+            ("v1/abcdefSecond", same_name),
+            ("v1/123456Peer", controls),
+            ("v1/stale0Hidden", expired),
+            ("v1/wrong0Hidden", different_pid),
+            ("v1/stand0Hidden", standalone),
+        ] {
+            registry.session_bindings.insert(id.into(), SessionBinding::new(workspace));
+        }
+        prune_stale_router_clients(&mut registry);
+        let dashboard = dashboard_routing(&registry, mine);
+        let entries: Vec<_> = dashboard
+            .workspaces
+            .iter()
+            .map(|worker| {
+                let labels: Vec<_> = worker.sessions.iter().map(|session| session.label.as_str()).collect();
+                (worker.name.as_deref(), worker.local, labels)
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (Some("Project"), true, vec!["abcdefL"]),
+                (Some("Project"), false, vec!["abcdefS"]),
+                (Some("Docs"), false, vec!["123456"]),
+            ]
+        );
+        assert_eq!(dashboard_workspace_name("/home/example-account"), None);
+    }
+
+    #[test]
+    fn dashboard_session_labels_extend_only_the_colliding_prefixes() {
+        let labels = dashboard_session_labels([
+            "v1/Hn4Q8ra-private",
+            "v1/Hn4Q8ra-second",
+            "v1/Hn4Q8rb-private",
+            "v1/7Mcf3D-unrelated",
+        ]);
+        assert_eq!(labels, ["Hn4Q8ra-p", "Hn4Q8ra-s", "Hn4Q8rb", "7Mcf3D"]);
+        let labels = dashboard_session_labels(["v1/short", "short", "v1/shorter-tail"]);
+        assert_eq!(labels, ["short·", "short", "shorte"]);
+        assert!(!dashboard_session_labels(["v1/\x1b\u{202e}unsafe"])[0].contains('\x1b'));
     }
 
     #[test]

@@ -64,6 +64,7 @@ const NGROK_URL_MASK: &str = "https://▓▓▓▓▓▓▓▓";
 const NGROK_DOMAIN_MASK: &str = "▓▓▓▓▓▓▓▓";
 const MCP_URL_REVEAL_BAR_CELLS: usize = 10;
 const STATUS_PANEL_HEIGHT: u16 = TUI_MASCOT_BLOCK_HEIGHT + 6;
+const DASHBOARD_WAITING_RAIL_COLOR: Color = Color::Rgb(91, 112, 134);
 const STATUS_LABEL_WIDTH: usize = 19;
 const GPT_5_6_AND_EARLIER_INPUT_USD_PER_1M: f64 = 5.0;
 const GPT_5_6_AND_EARLIER_OUTPUT_USD_PER_1M: f64 = 30.0;
@@ -225,41 +226,20 @@ fn debug_lane(direction: Option<FlowDirection>, lit_count: usize, cells: usize) 
     out
 }
 
-fn flow_lane_spans(
-    active: bool,
-    flow: Option<&FlowLane>,
-    palette: &theme::Palette,
-    now_millis: u128,
-) -> Vec<Span<'static>> {
-    const CELLS: usize = FLOW_ROW_CELLS;
-    let unlit = Style::default().fg(palette.muted_fg);
-    let lit = Style::default()
-        .fg(palette.info_fg)
-        .add_modifier(Modifier::BOLD);
+#[derive(Clone, Copy)]
+struct DashboardMotion {
+    direction: FlowDirection,
+    lit: usize,
+    session: Option<workspace_router::DashboardSessionKey>,
+}
 
-    let direction = flow.map(|flow| flow_direction(Some(flow), now_millis));
-    let lit_count = if active {
-        flow_lit_count(flow, now_millis, CELLS)
-    } else {
-        0
-    };
-
-    if lit_count == 0 || direction.is_none() {
-        return vec![Span::styled("─".repeat(CELLS), unlit), Span::raw(" ")];
-    }
-
-    let direction = direction.unwrap_or(FlowDirection::Forward);
-    let mut spans = Vec::with_capacity(CELLS + 1);
-    for i in 0..CELLS {
-        let lit_here = match direction {
-            FlowDirection::Forward => i < lit_count,
-            FlowDirection::Backward => i >= CELLS.saturating_sub(lit_count),
-        };
-        let style = if lit_here { lit } else { unlit };
-        spans.push(Span::styled("─".to_string(), style));
-    }
-    spans.push(Span::raw(" "));
-    spans
+fn flow_topology_progress(flow: &FlowLane, now_millis: u128) -> Option<DashboardMotion> {
+    let lit = flow_lit_count(Some(flow), now_millis, FLOW_ROW_CELLS);
+    (lit > 0).then(|| DashboardMotion {
+        direction: flow_direction(Some(flow), now_millis),
+        lit,
+        session: flow.dashboard_session,
+    })
 }
 
 fn terminal_cell_width(text: &str) -> usize {
@@ -1338,6 +1318,7 @@ fn flow_bootstrap_status_lines(
     app: &AppState,
     flow: &FlowLane,
     palette: &theme::Palette,
+    area: Rect,
     now_millis: u128,
 ) -> Vec<Line<'static>> {
     let action_label = latest_flow_action(flow);
@@ -1369,31 +1350,14 @@ fn flow_bootstrap_status_lines(
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from({
-            let computer_role_style = Style::default()
-                .fg(if app.server_running {
-                    palette.success_fg
-                } else {
-                    palette.muted_fg
-                })
-                .add_modifier(Modifier::BOLD);
-            let chatgpt_role_style = Style::default()
-                .fg(if app.remote_connected {
-                    palette.success_fg
-                } else {
-                    palette.muted_fg
-                })
-                .add_modifier(Modifier::BOLD);
-            let mut row = vec![Span::styled(
-                format!("  {}", flow_lane_left_label(ui_language)),
-                computer_role_style,
-            )];
-            row.extend(flow_lane_spans(true, Some(flow), palette, now_millis));
-            row.push(Span::styled("ChatGPT Web", chatgpt_role_style));
-            row
-        }),
-        Line::from(""),
     ];
+    lines.extend(dashboard_topology_lines(
+        app,
+        palette,
+        area,
+        flow_topology_progress(flow, now_millis),
+    ));
+    lines.push(Line::from(""));
     lines.extend(flow_phase_lines(
         Some(flow),
         app.show_detail_mode,
@@ -1856,9 +1820,11 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
         loop {
             interval.tick().await;
             let root = heartbeat_workspace.clone();
-            let _ =
+            let dashboard =
                 tokio::task::spawn_blocking(move || workspace_router::touch_router_client(&root))
-                    .await;
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
             let router_url = format!("http://127.0.0.1:3200/{}", heartbeat_mcp_slug);
             let router_health = async {
                 reqwest::Client::new()
@@ -1872,24 +1838,19 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                     .ok()
             }
             .await;
-            let (connected, ngrok_url) = router_health
+            let tunnel_status = router_health
                 .as_ref()
-                .map(|health| {
-                    (
-                        health.get("router").and_then(serde_json::Value::as_bool) == Some(true)
-                            && health
-                                .get("ngrokRunning")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true),
-                        health
-                            .get("ngrokUrl")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned),
-                    )
-                })
-                .unwrap_or((false, None));
+                .filter(|health| health.get("router").and_then(serde_json::Value::as_bool) == Some(true))
+                .and_then(|health| health.get("ngrokRunning").and_then(serde_json::Value::as_bool));
+            let connected = tunnel_status == Some(true);
+            let ngrok_url = router_health
+                .as_ref()
+                .and_then(|health| health.get("ngrokUrl").and_then(serde_json::Value::as_str))
+                .map(str::to_owned);
             {
                 let mut app = heartbeat_state.lock().await;
+                app.dashboard_routing = dashboard;
+                app.router_tunnel_status = tunnel_status;
                 app.ngrok_running = connected;
                 app.ngrok_url = if connected { ngrok_url } else { None };
             }
@@ -2548,7 +2509,7 @@ const STARTUP_WIDE_BODY_ROWS: u16 = 5;
 const STARTUP_STACKED_BODY_ROWS: u16 = 6;
 const STARTUP_BRANCH_LEFT: u16 = 6;
 const STARTUP_BRANCH_GAP: u16 = 3;
-const STARTUP_VERSION: &str = concat!("CatDesk v", env!("CARGO_PKG_VERSION"));
+const TUI_VERSION_LABEL: &str = concat!("CatDesk v", env!("CARGO_PKG_VERSION"));
 
 fn draw_mode_select(
     f: &mut Frame,
@@ -2693,16 +2654,18 @@ fn draw_startup_footer(
         .map(|hints| terminal_cell_width(hints))
         .max()
         .unwrap_or(0);
-    let version_width = terminal_cell_width(STARTUP_VERSION);
-    if width >= widest_shortcuts + 2 + version_width {
+    draw_footer_version(f, row, palette, widest_shortcuts + 2);
+}
+
+fn draw_footer_version(f: &mut Frame, row: Rect, palette: &theme::Palette, reserved_left: usize) {
+    let width = terminal_cell_width(TUI_VERSION_LABEL);
+    if usize::from(row.width) >= reserved_left + width {
         f.render_widget(
-            Paragraph::new(Line::styled(STARTUP_VERSION, muted)),
-            Rect::new(
-                row.right() - version_width as u16,
-                row.y,
-                version_width as u16,
-                1,
-            ),
+            Paragraph::new(Line::styled(
+                TUI_VERSION_LABEL,
+                Style::default().fg(palette.muted_fg),
+            )),
+            Rect::new(row.right() - width as u16, row.y, width as u16, 1),
         );
     }
 }
@@ -4024,8 +3987,8 @@ mod tests {
             .expect("draw main dashboard");
 
         let text = terminal_buffer_text(&terminal).replace(' ', "");
+        assert!(!text.contains("讓ChatGPTWeb變成程式代理"));
         for expected in [
-            "讓ChatGPTWeb變成程式代理",
             "狀態",
             "模式",
             "工具模式",
@@ -4056,6 +4019,1135 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn mcp_url_dashboard_keeps_keys_and_a_stable_bottom_version() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("catdesk-dashboard-footer-{unique}"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .unwrap();
+        app.server_running = true;
+        app.ngrok_running = true;
+        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.mcp_slug = "demo".into();
+        app.log("INFO", "MCP Server started on port 3200".into());
+        let url = app.public_mcp_url().unwrap();
+        let version = format!("CatDesk v{}", env!("CARGO_PKG_VERSION"));
+        let revealed_logs = HashMap::new();
+        let mut usage_animation = UsageAnimationState::default();
+        let mut log_view = None;
+
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            app.ui_language = language;
+            for (width, height, wide) in [(110, 40, true), (44, 32, false)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                for (connected, returning) in [(false, true), (true, true), (false, false)] {
+                    if !wide && !returning {
+                        continue;
+                    }
+                    app.remote_connected = connected;
+                    app.is_returning_user = returning;
+                    for reveal in [None, Some(std::time::Duration::from_secs(6))] {
+                        terminal
+                            .draw(|frame| {
+                                draw_ui(
+                                    frame,
+                                    &app,
+                                    0,
+                                    true,
+                                    &mut log_view,
+                                    None,
+                                    reveal,
+                                    false,
+                                    &revealed_logs,
+                                    &mut usage_animation,
+                                )
+                            })
+                            .unwrap();
+                        let screen = terminal_buffer_text(&terminal);
+                        let lines: Vec<_> = screen.lines().collect();
+                        let top = if returning {
+                            language.text("Status", "狀態")
+                        } else {
+                            language.text("What to do next?", "接下來怎麼做？")
+                        };
+                        assert!(lines[0].contains(top), "{screen}");
+                        assert!(!screen.contains("Turns ChatGPT"), "{screen}");
+                        assert!(!screen.contains("讓 ChatGPT Web"), "{screen}");
+                        assert!(screen.contains(language.text("MCP Server URL", "MCP 伺服器 URL")));
+                        if reveal.is_some() {
+                            assert!(screen.contains(&url), "{screen}");
+                            assert!(!screen.contains(super::MCP_URL_MASK), "{screen}");
+                        } else {
+                            assert!(screen.contains(super::MCP_URL_MASK), "{screen}");
+                            // The hint can wrap onto a second line in a narrow terminal.
+                            let button = language.text("Click to reveal", "點擊顯示");
+                            let compact: String = screen
+                                .chars()
+                                .filter(|c| !c.is_whitespace() && !matches!(c, '│' | '┃' | '║'))
+                                .collect();
+                            assert!(compact.contains(&button.replace(' ', "")), "{screen}");
+                            assert!(!screen.contains(&url), "{screen}");
+                        }
+
+                        let footer_row = height - 2;
+                        let footer = lines[usize::from(footer_row)];
+                        for label in ["[q]", "[Up/Down/Wheel]", "[End]", "[e]"] {
+                            assert!(footer.contains(label), "{screen}");
+                        }
+                        assert_eq!(log_view.as_ref().unwrap().area.bottom(), height - 3);
+                        if wide {
+                            for description in [
+                                language.text("Quit", "離開"),
+                                language.text("Scroll", "捲動"),
+                                language.text("Latest", "最新"),
+                                language.text("Export logs", "匯出紀錄"),
+                            ] {
+                                assert!(footer.contains(description), "{screen}");
+                            }
+                            let x = terminal_cell_width(&footer[..footer.find(&version).unwrap()]);
+                            assert_eq!(x + terminal_cell_width(&version), usize::from(width - 3));
+                            assert_eq!(screen.matches(&version).count(), 1);
+                            let cell = &terminal.backend().buffer()[(x as u16, footer_row)];
+                            assert_eq!(cell.fg, app.current_theme().palette.muted_fg);
+                            assert!(!cell.modifier.contains(super::Modifier::BOLD));
+                        } else {
+                            assert!(!screen.contains(&version), "{screen}");
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn dashboard_highlights_only_the_running_mode_and_permissions() {
+        use super::Mode;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!("catdesk-dashboard-choices-{unique}"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(
+            3200,
+            workspace.to_string_lossy().into_owned(),
+            workspace.join("config.toml"),
+        )
+        .unwrap();
+        app.server_running = true;
+        app.ngrok_running = true;
+        app.is_returning_user = true;
+        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.mcp_slug = "demo".into();
+        let url = app.public_mcp_url().unwrap();
+        let palette = app.current_theme().palette;
+        let revealed_logs = HashMap::new();
+        let mut usage_animation = UsageAnimationState::default();
+        let mut log_view = None;
+
+        for (language, width, modes, permissions) in [
+            (
+                UiLanguage::English,
+                80,
+                ["Control Computer", "Control Browser", "Both"],
+                ["Read & write", "Read-only"],
+            ),
+            (
+                UiLanguage::English,
+                44,
+                ["Computer", "Browser", "Both"],
+                ["Read & write", "Read-only"],
+            ),
+            (
+                UiLanguage::TraditionalChinese,
+                80,
+                ["控制電腦", "控制瀏覽器", "兩者皆用"],
+                ["讀寫", "唯讀"],
+            ),
+            (
+                UiLanguage::TraditionalChinese,
+                44,
+                ["電腦", "瀏覽器", "兩者"],
+                ["讀寫", "唯讀"],
+            ),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            app.ui_language = language;
+            for (mode_index, mode) in [Mode::Computer, Mode::Browser, Mode::Both]
+                .into_iter()
+                .enumerate()
+            {
+                app.mode = mode;
+                for (permission_index, permission) in [ToolMode::MultiTools, ToolMode::ReadOnly]
+                    .into_iter()
+                    .enumerate()
+                {
+                    app.tool_mode = permission;
+                    terminal
+                        .draw(|frame| {
+                            draw_ui(
+                                frame,
+                                &app,
+                                0,
+                                true,
+                                &mut log_view,
+                                None,
+                                Some(std::time::Duration::from_secs(6)),
+                                false,
+                                &revealed_logs,
+                                &mut usage_animation,
+                            )
+                        })
+                        .unwrap();
+                    let screen = terminal_buffer_text(&terminal);
+                    let rows: Vec<_> = screen.lines().collect();
+                    assert!(screen.contains(&url), "{screen}");
+                    for key in ["[q]", "[Up/Down/Wheel]", "[End]", "[e]"] {
+                        assert!(rows[22].contains(key), "{screen}");
+                    }
+
+                    for (row, title, choices, selected_index) in [
+                        (2, language.text("Mode", "模式"), modes.as_slice(), mode_index),
+                        (
+                            3,
+                            language.text("Tool mode", "工具模式"),
+                            permissions.as_slice(),
+                            permission_index,
+                        ),
+                    ] {
+                        let line = rows[row];
+                        assert!(line.contains(title), "{line}");
+                        assert!(line.contains(&choices.join("  ")), "{line}");
+                        assert!(!line.contains(['[', '(', ')', ']']), "{line}");
+                        for (index, label) in choices.iter().enumerate() {
+                            let start = line.find(label).unwrap();
+                            let column = terminal_cell_width(&line[..start]) as u16;
+                            let style = &terminal.backend().buffer()[(column, row as u16)];
+                            let selected = index == selected_index;
+                            let fg = if selected { palette.primary_fg } else { palette.muted_fg };
+                            assert_eq!(style.fg, fg, "{line}: {label}");
+                            assert!(
+                                !style.modifier.contains(super::Modifier::BOLD),
+                                "{line}: {label}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn dashboard_keeps_router_geometry_when_a_workspace_binds_a_session() {
+        use super::workspace_router::DashboardRouting;
+        let workspace = std::env::temp_dir().join(format!(
+            "catdesk-topology-test-{}",
+            uuid::Uuid::new_v4(),
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let local_workspace = "/tmp/current/CatDesk";
+        let mut app =
+            AppState::new_for_test(3201, local_workspace.into(), workspace.join("config.toml"))
+                .unwrap();
+        app.server_running = true;
+        app.ngrok_running = true;
+        app.is_returning_user = true;
+        app.mcp_slug = "local-demo".into();
+        let own_base = "https://catdesk.invalid";
+        let peer_paths = [
+            "/tmp/fake-peer-account/fake-peer-token/Docs",
+            "/tmp/fake-peer-account/fake-peer-session/We\x1b\u{202e}b",
+        ];
+        let palette = app.current_theme().palette;
+        let render = |terminal: &mut Terminal<TestBackend>, app: &AppState, reveal: bool| {
+            let mut log_view = None;
+            let mut usage_animation = UsageAnimationState::default();
+            terminal
+                .draw(|frame| {
+                    draw_ui(
+                        frame,
+                        app,
+                        0,
+                        true,
+                        &mut log_view,
+                        None,
+                        reveal.then(|| std::time::Duration::from_secs(6)),
+                        false,
+                        &HashMap::new(),
+                        &mut usage_animation,
+                    )
+                })
+                .unwrap();
+            terminal_buffer_text(terminal)
+        };
+
+        let assert_idle_ports = |terminal: &Terminal<TestBackend>, screen: &str| {
+            let rows: Vec<_> = screen.lines().collect();
+            let top = rows
+                .iter()
+                .position(|row| row.contains("╭────────╮"))
+                .unwrap_or_else(|| panic!("missing Router while idle:\n{screen}"));
+            let router_x = terminal_cell_width(&rows[top][..rows[top].find('╭').unwrap()]);
+            for (offset, name, stroke, left_port) in
+                [(1, "CatDesk", '━', '┥'), (2, "Docs", '─', '┤'), (3, "Web", '─', '┤')]
+            {
+                let row = rows[top + offset];
+                assert!(row.contains(name), "{screen}");
+                let port = row.find(left_port).unwrap();
+                assert!(row[..port].ends_with(stroke), "{screen}");
+                assert_eq!(router_x, terminal_cell_width(&row[..port]), "{screen}");
+                assert!(!row[port..].contains(['├', '┝']), "{screen}");
+                let buffer = terminal.backend().buffer();
+                let y = (top + offset) as u16;
+                assert_eq!(buffer[(router_x as u16, y)].fg, palette.border_fg, "{screen}");
+                assert_eq!(
+                    buffer[(router_x as u16 - 1, y)].fg,
+                    super::DASHBOARD_WAITING_RAIL_COLOR,
+                    "{screen}"
+                );
+            }
+            assert!(rows[top + 4].contains("╰────────╯"), "{screen}");
+            (top, router_x)
+        };
+        let health_colors = |terminal: &Terminal<TestBackend>, screen: &str| {
+            let (y, row) = screen
+                .lines()
+                .enumerate()
+                .find(|(_, row)| {
+                    let scoped = row.trim_matches(['│', '┃', '║']);
+                    (scoped.contains("╭────────╮") && scoped.contains("MCP") && scoped.contains("ngrok"))
+                        || scoped.split_whitespace().take(2).eq(["MCP", "ngrok"])
+                })
+                .unwrap_or_else(|| panic!("missing link labels:\n{screen}"));
+            ["MCP", "ngrok"].map(|name| {
+                let x = terminal_cell_width(&row[..row.find(name).unwrap()]);
+                terminal.backend().buffer()[(x as u16, y as u16)].fg
+            })
+        };
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            app.ui_language = language;
+            let peers_label = language.text("Other workers", "其他工作區");
+            for (width, height) in [(80, 24), (44, 24), (266, 53)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                app.workspace_worker = true;
+                app.dashboard_routing = Some(DashboardRouting::for_test(&peer_paths));
+                app.router_tunnel_status = Some(true);
+                app.server_running = true;
+                app.ngrok_running = true;
+                app.ngrok_url = Some(own_base.to_owned());
+                let url = app.public_mcp_url().unwrap();
+                let screen = render(&mut terminal, &app, false);
+                let rows: Vec<_> = screen.lines().collect();
+                assert!(screen.contains(super::MCP_URL_MASK), "{screen}");
+                assert!(!screen.contains(&url));
+                let (top, router_x) = assert_idle_ports(&terminal, &screen);
+                assert!(!screen.contains(peers_label), "{screen}");
+                assert!(!screen.contains(['✅', '❌']), "{screen}");
+                if width >= 80 {
+                    assert_eq!(health_colors(&terminal, &screen), [palette.success_fg; 2]);
+                }
+                for hidden in ["fake-peer-account", "fake-peer-token", "fake-peer-session"] {
+                    assert!(!screen.contains(hidden), "{screen}");
+                }
+                assert!(!screen.contains('\x1b'));
+                for key in ["[q]", "[Up/Down/Wheel]", "[End]", "[e]"] {
+                    assert!(rows[usize::from(height - 2)].contains(key), "{screen}");
+                }
+
+                let revealed = render(&mut terminal, &app, true);
+                assert!(revealed.contains(&url), "{revealed}");
+                assert_idle_ports(&terminal, &revealed);
+                assert!(!revealed.contains(['✅', '❌']), "{revealed}");
+
+                app.dashboard_routing.as_mut().unwrap().workspaces[0]
+                    .sessions
+                    .push(dashboard_test_session("Hn4Q8rA"));
+                app.remote_connected = true;
+                let connected = render(&mut terminal, &app, false);
+                let connected_rows: Vec<_> = connected.lines().collect();
+                let status_width = if width >= 120 {
+                    width - super::TUI_MASCOT_BLOCK_WIDTH
+                } else {
+                    width
+                };
+                for offset in [0, 1, 3, 4] {
+                    // The adjacent mascot animates independently of the Status panel.
+                    let status_row = |row| super::trim_line(row, usize::from(status_width));
+                    assert_eq!(
+                        status_row(rows[top + offset]),
+                        status_row(connected_rows[top + offset]),
+                        "{connected}"
+                    );
+                }
+                let connected_port = connected_rows[top + 2].find('┤').unwrap();
+                assert_eq!(
+                    terminal_cell_width(&connected_rows[top + 2][..connected_port]),
+                    router_x,
+                    "{connected}"
+                );
+                assert!(connected_rows[top + 2].contains("Docs"), "{connected}");
+                let (left, right) = dashboard_test_session_spans(connected_rows[top + 2]);
+                assert!(left > 0 && left == right, "{connected}");
+                assert!(connected_rows[top + 2].contains("├─"), "{connected}");
+                assert!(connected_rows[top + 2].contains("Hn4Q8rA"), "{connected}");
+                if width == 80 && language == UiLanguage::English {
+                    println!(
+                        "80x24 waiting then connected\n{}\n\n{}",
+                        rows[top..=top + 4].join("\n"),
+                        connected_rows[top..=top + 4].join("\n")
+                    );
+                }
+                app.remote_connected = false;
+            }
+
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            app.workspace_worker = true;
+            app.dashboard_routing = None;
+            app.router_tunnel_status = None;
+            app.server_running = false;
+            app.ngrok_running = false;
+            app.ngrok_url = None;
+            let single = render(&mut terminal, &app, false);
+            assert!(!single.contains(['✅', '❌']), "{single}");
+            assert_eq!(health_colors(&terminal, &single), [palette.danger_fg, palette.muted_fg]);
+            assert!(
+                single.lines().any(|row| row.contains("CatDesk") && row.contains("━┥ Router │")),
+                "{single}"
+            );
+
+            app.dashboard_routing = Some(DashboardRouting::for_test(&[
+                "/tmp/Docs", "/tmp/A", "/tmp/B", "/tmp/C", "/tmp/D",
+            ]));
+            app.server_running = true;
+            app.router_tunnel_status = Some(false);
+            let summarized = render(&mut terminal, &app, false);
+            let rows: Vec<_> = summarized.lines().collect();
+            let top = rows.iter().position(|row| row.contains("╭────────╮")).unwrap();
+            assert!(rows[top + 2].contains("Docs") && rows[top + 2].contains("─┤"), "{summarized}");
+            assert!(rows[top + 3].contains('A') && rows[top + 3].contains("─┤"), "{summarized}");
+            assert!(rows[top + 4].contains("╰────────╯"), "{summarized}");
+            assert!(rows[top + 5].contains("+3"), "{summarized}");
+            assert!(!summarized.contains(['✅', '❌']), "{summarized}");
+            assert_eq!(health_colors(&terminal, &summarized), [palette.success_fg, palette.danger_fg]);
+
+            app.workspace_worker = false;
+            app.ngrok_running = true;
+            let standalone = render(&mut terminal, &app, false);
+            assert!(!standalone.contains("Router"));
+            assert!(!standalone.contains(peers_label));
+            assert!(!standalone.contains("Docs"));
+            assert!(!standalone.contains(['✅', '❌']), "{standalone}");
+            assert_eq!(health_colors(&terminal, &standalone), [palette.success_fg; 2]);
+            assert!(standalone.contains("ChatGPT Web"));
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    fn dashboard_test_session(label: &str) -> super::workspace_router::DashboardSession {
+        super::workspace_router::DashboardSession {
+            key: super::workspace_router::dashboard_session_key(label),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn dashboard_connects_colored_routes_to_aligned_ports_on_one_router() {
+        use super::state::{FlowDirection, ServerUiEvent};
+        use super::workspace_router::{
+            DashboardRouting, DashboardWorkspace, dashboard_session_key,
+        };
+        use std::collections::HashSet;
+
+        let workspace = std::env::temp_dir().join(format!(
+            "catdesk-session-ports-{}",
+            uuid::Uuid::new_v4(),
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app =
+            AppState::new_for_test(3201, "/tmp/current/w1".into(), workspace.join("config.toml"))
+                .unwrap();
+        app.workspace_worker = true;
+        app.server_running = true;
+        app.ngrok_running = true;
+        app.router_tunnel_status = Some(true);
+        app.is_returning_user = true;
+        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.dashboard_routing = Some(DashboardRouting {
+            workspaces: vec![
+                DashboardWorkspace {
+                    name: Some("w1".into()),
+                    local: true,
+                    sessions: vec![dashboard_test_session("Hn4Q8rA"), dashboard_test_session("Hn4Q8rB")],
+                },
+                DashboardWorkspace {
+                    name: Some("CatDesk".into()),
+                    local: false,
+                    sessions: vec![dashboard_test_session("7Mcf3D")],
+                },
+                DashboardWorkspace {
+                    name: Some("w2".into()),
+                    local: false,
+                    sessions: Vec::new(),
+                },
+            ],
+        });
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            flow_id: "session-activity-test".into(),
+            dashboard_session: Some(dashboard_session_key("Hn4Q8rB")),
+            events: vec!["tools/call:read".into()],
+            direction: FlowDirection::Forward,
+        });
+        let motion = app.flows[0].anim_queue.front_mut().unwrap();
+        motion.start_cells = super::FLOW_ROW_CELLS;
+        motion.end_cells = super::FLOW_ROW_CELLS;
+        motion.ends_ms = motion.started_ms + 30_000;
+
+        let palette = app.current_theme().palette;
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            app.ui_language = language;
+            for (width, height) in [(44, 24), (80, 24), (266, 53)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        draw_ui(
+                            frame,
+                            &app,
+                            0,
+                            true,
+                            &mut None,
+                            None,
+                            None,
+                            false,
+                            &HashMap::new(),
+                            &mut UsageAnimationState::default(),
+                        );
+                    })
+                    .unwrap();
+                let screen = terminal_buffer_text(&terminal);
+                let rows: Vec<_> = screen.lines().collect();
+                let (y, header) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains("╭────────╮"))
+                    .unwrap_or_else(|| panic!("missing route header:\n{screen}"));
+                let (workspace_title, mcp, ngrok, web) = if width >= 80 {
+                    (language.text("Workspace", "工作區"), "MCP", "ngrok", "ChatGPT Web")
+                } else {
+                    (language.text("WS", "工作區"), "M", "ng", "Web")
+                };
+                let router_start = header.find("╭────────╮").unwrap();
+                let router_x = terminal_cell_width(&header[..router_start]);
+                let router_end = router_x + terminal_cell_width("╭────────╮") - 1;
+                assert!(
+                    header[..router_start]
+                        .trim_start_matches(['│', '┃', '║'])
+                        .split_whitespace()
+                        .eq([workspace_title, mcp]),
+                    "{screen}"
+                );
+                let right_header = &header[router_start + "╭────────╮".len()..];
+                assert!(right_header.trim_start().starts_with(ngrok), "{screen}");
+                let web_x = terminal_cell_width(&header[..header.rfind(web).unwrap()]);
+                let buffer = terminal.backend().buffer();
+                for label in [mcp, ngrok] {
+                    let x = terminal_cell_width(&header[..header.rfind(label).unwrap()]);
+                    let caption = &buffer[(x as u16, y as u16)];
+                    assert!(caption.modifier.contains(super::Modifier::DIM), "{screen}");
+                }
+                assert!(!buffer[(web_x as u16, y as u16)].modifier.contains(super::Modifier::DIM), "{screen}");
+                assert_eq!(
+                    terminal_cell_width(&rows[y + 5][..rows[y + 5].find("╰────────╯").unwrap()]),
+                    router_x,
+                    "{screen}"
+                );
+                assert!(rows[y + 2].contains("┥ Router ┝"), "{screen}");
+                assert_eq!(screen.matches("Router").count(), 1, "{screen}");
+                assert!(rows[y + 1].contains("│ ━"), "{screen}");
+                assert!(!rows[y + 2].contains("w1"), "{screen}");
+                let workspace_center = dashboard_test_text_center_twice(header, workspace_title);
+                for (offset, name) in [(1, "w1"), (3, "CatDesk"), (4, "w2")] {
+                    let name_center = dashboard_test_text_center_twice(rows[y + offset], name);
+                    assert!(name_center.abs_diff(workspace_center) <= 1, "{screen}");
+                }
+                assert!(!rows[y..=y + 5].iter().any(|row| row.contains(['╱', '╲'])), "{screen}");
+
+                let mut colors = HashSet::new();
+                for (row, prefix, active, local) in [
+                    (y + 1, "Hn4Q8rA", false, true),
+                    (y + 2, "Hn4Q8rB", true, true),
+                    (y + 3, "7Mcf3D", false, false),
+                ] {
+                    let (stroke, left_joint, right_joint) = if local {
+                        ('━', '┥', '┝')
+                    } else {
+                        ('─', '┤', '├')
+                    };
+                    let lane = rows[row];
+                    let left_port = lane.find(left_joint).unwrap();
+                    let right_port = left_port + lane[left_port..].find(right_joint).unwrap();
+                    let left_rail = &lane[..left_port];
+                    assert!(left_rail.ends_with(stroke), "{screen}");
+                    assert!(!left_rail.contains(['┬', '├', '╰', '╱', '╲', '\\', '/']), "{screen}");
+                    assert!(lane[right_port..].starts_with(&format!("{right_joint}{stroke}")), "{screen}");
+                    let (left, right) = dashboard_test_session_spans(lane);
+                    assert_eq!(left, right, "{lane}");
+                    assert_eq!(terminal_cell_width(&lane[..left_port]), router_x, "{screen}");
+                    assert_eq!(terminal_cell_width(&lane[..right_port]), router_end, "{screen}");
+                    let session_x = terminal_cell_width(&lane[..lane.find(prefix).unwrap()]);
+                    let session_center = 2 * session_x + terminal_cell_width(prefix);
+                    let web_center = 2 * web_x + terminal_cell_width(web);
+                    assert!(session_center.abs_diff(web_center) <= 1, "{screen}");
+                    let buffer = terminal.backend().buffer();
+                    let rail_color = super::dashboard_session_color(dashboard_session_key(prefix));
+                    assert!(colors.insert(rail_color), "{screen}");
+                    let color = if active {
+                        let glow = super::dashboard_glow_style(rail_color).fg.unwrap();
+                        assert_ne!(glow, rail_color, "{screen}");
+                        glow
+                    } else {
+                        rail_color
+                    };
+                    for x in (router_x - left..router_x).chain(router_end + 1..=router_end + right) {
+                        let cell = &buffer[(x as u16, row as u16)];
+                        assert_eq!(cell.fg, color, "{screen}");
+                        assert_eq!(cell.modifier.contains(super::Modifier::BOLD), active, "{screen}");
+                    }
+                    for x in [router_x, router_end] {
+                        let cell = &buffer[(x as u16, row as u16)];
+                        assert_eq!(cell.fg, palette.border_fg, "{screen}");
+                        assert!(!cell.modifier.contains(super::Modifier::BOLD), "{screen}");
+                    }
+                    assert_eq!(buffer[(session_x as u16, row as u16)].fg, palette.primary_fg, "{screen}");
+                }
+                let idle = rows[y + 4];
+                assert!(idle.contains("w2") && idle.contains("─┤        │"), "{screen}");
+                let buffer = terminal.backend().buffer();
+                assert_eq!(buffer[(router_x as u16, (y + 4) as u16)].fg, palette.border_fg);
+                assert_eq!(
+                    buffer[((router_x - 1) as u16, (y + 4) as u16)].fg,
+                    super::DASHBOARD_WAITING_RAIL_COLOR
+                );
+                assert!(!screen.contains("v1/"), "{screen}");
+                if language == UiLanguage::English && width == 80 {
+                    println!("80x24 session switchboard\n{}", rows[y..=y + 5].join("\n"));
+                }
+            }
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn dashboard_glow_sweeps_both_rails_in_the_event_direction() {
+        use super::{Color, DashboardMotion, FlowDirection, Style};
+
+        let base = Color::Rgb(86, 111, 134);
+        let glow = super::dashboard_glow_style(base);
+        let lit = glow.fg.unwrap();
+        let Color::Rgb(r, g, b) = lit else {
+            panic!("the glow should be RGB");
+        };
+        assert!(r > 86 && g > 111 && b > 134);
+
+        let paint = |direction, lit_cells: usize| {
+            let motion = Some(DashboardMotion {
+                direction,
+                lit: lit_cells,
+                session: None,
+            });
+            [0, 4].into_iter()
+                .flat_map(|start| {
+                    super::dashboard_link_stroke(
+                        motion, 8, start, 4, "━", Style::default().fg(base), glow,
+                    )
+                })
+                .flat_map(|span| vec![span.style.fg.unwrap(); span.width()])
+                .collect::<Vec<_>>()
+        };
+        let quarter = super::FLOW_ROW_CELLS / 4;
+        assert_eq!(
+            paint(FlowDirection::Forward, quarter),
+            [lit, lit, base, base, base, base, base, base],
+        );
+        assert_eq!(
+            paint(FlowDirection::Forward, 3 * quarter),
+            [lit, lit, lit, lit, lit, lit, base, base],
+        );
+        assert_eq!(
+            paint(FlowDirection::Backward, quarter),
+            [base, base, base, base, base, base, lit, lit],
+        );
+        assert_eq!(
+            paint(FlowDirection::Backward, 3 * quarter),
+            [base, base, lit, lit, lit, lit, lit, lit],
+        );
+        assert_eq!(paint(FlowDirection::Forward, 0), [base; 8]);
+    }
+
+    #[test]
+    fn dashboard_route_colors_stay_subdued_and_distinct_as_sessions_grow() {
+        let sessions: Vec<_> = (0..32)
+            .map(|index| dashboard_test_session(&format!("session-{index}")))
+            .collect();
+        let unique: std::collections::HashSet<_> = sessions
+            .iter()
+            .map(|session| super::dashboard_session_color(session.key))
+            .collect();
+        assert_eq!(unique.len(), sessions.len());
+        for color in unique {
+            let super::Color::Rgb(r, g, b) = color else {
+                panic!("unexpected route color: {color:?}");
+            };
+            assert!([r, g, b].into_iter().all(|channel| (80..=150).contains(&channel)));
+        }
+    }
+
+    #[test]
+    fn dashboard_route_color_survives_rebinding_and_a_new_neighbor() {
+        use super::workspace_router::{DashboardRouting, DashboardSession};
+
+        let workspace = std::env::temp_dir().join(format!(
+            "catdesk-route-identity-{}",
+            uuid::Uuid::new_v4(),
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let app =
+            AppState::new_for_test(3201, "/tmp/Local".into(), workspace.join("config.toml")).unwrap();
+        let palette = app.current_theme().palette;
+        let mut dashboard = DashboardRouting::for_test(&["/tmp/Local", "/tmp/Other"]);
+        dashboard.workspaces[0].local = true;
+        dashboard.workspaces[0].sessions.push(DashboardSession {
+            key: [4; 32],
+            label: "Original".into(),
+        });
+
+        let paint = |routing: &DashboardRouting, label: &str| {
+            let lines = super::dashboard_routed_lanes(
+                &app, &palette, Rect::new(0, 0, 74, 14), Some(routing), None,
+            );
+            let lane = lines
+                .iter()
+                .find(|line| line.spans.iter().any(|span| span.content == label))
+                .unwrap();
+            lane.spans.iter()
+                .filter(|span| span.content.starts_with(['─', '━']))
+                .map(|span| span.style.fg.unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let original = paint(&dashboard, "Original");
+        assert_eq!(original.len(), 2);
+        assert_eq!(original[0], original[1]);
+
+        // This digest sorted first and used the same starting slot in the old
+        // snapshot palette, which used to change the original session's color.
+        let mut neighbor = [4; 32];
+        neighbor[1] = 0;
+        neighbor[2] = 18;
+        neighbor[3] = 19;
+        let rebound = dashboard.workspaces[0].sessions.pop().unwrap();
+        dashboard.workspaces[1].sessions.push(rebound);
+        dashboard.workspaces[0].sessions.push(DashboardSession {
+            key: neighbor,
+            label: "Neighbor".into(),
+        });
+        assert_eq!(paint(&dashboard, "Original"), original);
+        assert_ne!(paint(&dashboard, "Neighbor"), original);
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    fn dashboard_test_text_center_twice(row: &str, label: &str) -> usize {
+        let start = row.find(label).unwrap_or_else(|| panic!("missing {label} in {row}"));
+        2 * terminal_cell_width(&row[..start]) + terminal_cell_width(label)
+    }
+
+    fn dashboard_test_session_spans(lane: &str) -> (usize, usize) {
+        let (left, router) = lane.split_once(['┤', '┥']).unwrap();
+        let (_, right) = router.split_once(['├', '┝']).unwrap();
+        let is_stroke = |cell: &char| matches!(cell, '─' | '━');
+        (
+            left.chars().rev().take_while(is_stroke).count(),
+            right.chars().take_while(is_stroke).count(),
+        )
+    }
+
+    #[test]
+    fn dashboard_route_spans_stay_symmetric_with_even_workspace_counts() {
+        use super::workspace_router::{DashboardRouting, DashboardWorkspace};
+        let local = std::env::temp_dir().join(format!("catdesk-symmetric-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&local).unwrap();
+        let app = AppState::new_for_test(3201, "/tmp/w1".into(), local.join("config.toml")).unwrap();
+        let palette = app.current_theme().palette;
+
+        for count in [2, 4] {
+            let dashboard = DashboardRouting {
+                workspaces: ["w1", "CatDesk", "W", "Playground"][..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| DashboardWorkspace {
+                        name: Some((*name).into()),
+                        local: index == 0,
+                        sessions: if index % 2 == 1 {
+                            vec![dashboard_test_session(&format!("Even0{index}"))]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .collect(),
+            };
+            for width in [38, 74, 260] {
+                let lines = super::dashboard_routed_lanes(
+                    &app, &palette, Rect::new(0, 0, width, 18), Some(&dashboard), None,
+                );
+                let lanes: Vec<String> = lines.iter()
+                    .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .filter(|line: &String| line.contains("Even0"))
+                    .collect();
+                assert_eq!(lanes.len(), count / 2, "{lanes:?}");
+                for lane in lanes {
+                    let (left, right) = dashboard_test_session_spans(&lane);
+                    assert!(left > 0 && left == right, "{width} columns: {lane}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn dashboard_workspace_group_keeps_every_session_route_straight() {
+        use super::workspace_router::{DashboardRouting, DashboardWorkspace};
+        let local = std::env::temp_dir().join(format!("catdesk-route-group-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&local).unwrap();
+        let app = AppState::new_for_test(3201, "/tmp/w1".into(), local.join("config.toml")).unwrap();
+        let ids = ["Hn4Q8rA", "Hn4Q8rB", "Hn4Q8rC"];
+
+        for session_count in [2, 3] {
+            let dashboard = DashboardRouting {
+                workspaces: vec![
+                    DashboardWorkspace {
+                        name: Some("w1".into()),
+                        local: true,
+                        sessions: ids[..session_count].iter().map(|id| dashboard_test_session(id)).collect(),
+                    },
+                    DashboardWorkspace {
+                        name: Some("CatDesk".into()),
+                        local: false,
+                        sessions: vec![dashboard_test_session("7Mcf3D")],
+                    },
+                ],
+            };
+            for width in [38, 74, 260] {
+                let lines = super::dashboard_routed_lanes(
+                    &app,
+                    &app.current_theme().palette,
+                    Rect::new(0, 0, width, 14),
+                    Some(&dashboard),
+                    None,
+                );
+                let text: Vec<String> = lines.iter()
+                    .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+                    .collect();
+                let cell = |row: &str, glyph: char| {
+                    terminal_cell_width(&row[..row.find(glyph).unwrap()])
+                };
+                let router_x = cell(&text[1], '╭');
+                let solo_row = &text[2 + session_count];
+                let rails = dashboard_test_session_spans(solo_row);
+                assert!(rails.0 > 0 && rails.0 == rails.1, "{text:?}");
+                assert!(solo_row.starts_with(' ') && solo_row.contains("CatDesk"), "{text:?}");
+                for (index, id) in ids[..session_count].iter().enumerate() {
+                    let row = &text[2 + index];
+                    assert!(row.starts_with(' ') && row.contains(id), "{text:?}");
+                    assert_eq!(row.contains("w1"), index == 0, "{text:?}");
+                    let rail = row.find('━').unwrap();
+                    let port = row.find('┥').unwrap();
+                    assert!(row[..rail].ends_with(" │ "), "{text:?}");
+                    assert!(row[rail..port].chars().all(|glyph| glyph == '━'), "{text:?}");
+                    assert_eq!(cell(row, '┥'), router_x, "{text:?}");
+                    assert_eq!(dashboard_test_session_spans(row), rails, "{text:?}");
+                }
+                assert_eq!(cell(&text[3 + session_count], '╰'), router_x, "{text:?}");
+            }
+        }
+        std::fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn dashboard_session_lanes_do_not_retruncate_disambiguated_ids() {
+        use super::workspace_router::{DashboardRouting, DashboardWorkspace};
+        let local = std::env::temp_dir().join(format!("catdesk-dense-lanes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&local).unwrap();
+        let app = AppState::new_for_test(3201, "/tmp/w1".into(), local.join("config.toml")).unwrap();
+        let dashboard = DashboardRouting {
+            workspaces: vec![DashboardWorkspace {
+                name: Some("w1".into()),
+                local: true,
+                sessions: ["abcdef1234567890A", "abcdef1234567890B"]
+                    .into_iter().map(dashboard_test_session).collect(),
+            }],
+        };
+        let lines = super::dashboard_routed_lanes(
+            &app,
+            &app.current_theme().palette,
+            Rect::new(0, 0, 28, 12),
+            Some(&dashboard),
+            None,
+        );
+        let text: String = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(!text.contains("abcdef"), "{text}");
+        assert!(text.contains("+2"), "{text}");
+
+        let wide: Vec<String> = super::dashboard_routed_lanes(
+            &app, &app.current_theme().palette, Rect::new(0, 0, 260, 14), Some(&dashboard), None,
+        )
+        .iter()
+        .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+        .collect();
+        let web_center = dashboard_test_text_center_twice(&wide[1], "ChatGPT Web");
+        for (index, label) in ["abcdef1234567890A", "abcdef1234567890B"].into_iter().enumerate() {
+            let id_center = dashboard_test_text_center_twice(&wide[2 + index], label);
+            assert!(id_center.abs_diff(web_center) <= 1, "{wide:?}");
+        }
+        std::fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn dashboard_keeps_the_latest_tool_visible_above_logs_with_multiple_workspaces() {
+        use super::workspace_router::DashboardRouting;
+
+        let workspace = std::env::temp_dir().join(format!(
+            "catdesk-dashboard-tool-{}",
+            uuid::Uuid::new_v4(),
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app =
+            AppState::new_for_test(3201, "/tmp/Project".into(), workspace.join("config.toml")).unwrap();
+        app.ui_language = UiLanguage::English;
+        app.workspace_worker = true;
+        app.is_returning_user = true;
+        app.server_running = true;
+        app.remote_connected = true;
+        app.ngrok_url = Some("https://catdesk.invalid".into());
+        let mut routing = DashboardRouting::for_test(&["/tmp/Docs", "/tmp/Playground"]);
+        routing.workspaces[0].sessions.push(dashboard_test_session("SessionA"));
+        routing.workspaces[1].sessions.push(dashboard_test_session("SessionB"));
+        app.dashboard_routing = Some(routing);
+        app.record_flow("earlier", &["tools/call:read".into()], super::FlowDirection::Forward);
+        app.record_flow("latest", &["tools/call:run_command".into()], super::FlowDirection::Forward);
+        app.log("INFO", "log stays visible".into());
+
+        for (width, height, logs_height) in [(44, 24, 3), (80, 24, 3), (266, 53, 22)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut log_view = None;
+            terminal
+                .draw(|frame| {
+                    draw_ui(
+                        frame,
+                        &app,
+                        0,
+                        true,
+                        &mut log_view,
+                        None,
+                        None,
+                        false,
+                        &HashMap::new(),
+                        &mut UsageAnimationState::default(),
+                    );
+                })
+                .unwrap();
+            let screen = terminal_buffer_text(&terminal);
+            let rows: Vec<_> = screen.lines().collect();
+            let router_bottom = rows.iter().position(|row| row.contains("╰────────╯")).unwrap();
+            let logs_top = rows.iter().position(|row| row.contains(" Logs ")).unwrap();
+            assert_eq!(log_view.unwrap().area.height, logs_height, "{screen}");
+            let request_rows = &rows[router_bottom + 1..logs_top];
+            assert!(request_rows.iter().any(|row| row.contains("run_command")), "{screen}");
+            if width == 266 {
+                assert!(request_rows.iter().any(|row| row.contains("Req")), "{screen}");
+            }
+            assert!(screen.contains("SessionA") && screen.contains("SessionB"), "{screen}");
+            assert!(screen.contains("log stays visible"), "{screen}");
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn dashboard_draws_one_topology_when_activity_starts_and_ends() {
+        use super::FlowDirection;
+        use super::workspace_router::DashboardRouting;
+
+        let workspace = std::env::temp_dir().join(format!(
+            "catdesk-topology-transition-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(3201, "/tmp/Project".into(), workspace.join("config.toml"))
+            .unwrap();
+        app.server_running = true;
+        app.ngrok_running = true;
+        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.is_returning_user = true;
+        let peers = ["/test/private-account/Docs", "/test/private-token/Playground"];
+        let render = |terminal: &mut Terminal<TestBackend>,
+                      app: &AppState,
+                      animated: bool,
+                      bootstrapping: bool| {
+            terminal
+                .draw(|frame| {
+                    draw_ui(
+                        frame,
+                        app,
+                        0,
+                        true,
+                        &mut None,
+                        None,
+                        None,
+                        false,
+                        &HashMap::new(),
+                        &mut UsageAnimationState::default(),
+                    )
+                })
+                .unwrap();
+            let screen = terminal_buffer_text(terminal);
+            let local = app.ui_language.text("Your computer", "你的電腦");
+            let short = app.ui_language.text("Computer", "電腦");
+            let full_width = terminal.backend().buffer().area.width >= 80;
+            if full_width && !app.workspace_worker {
+                assert_eq!(screen.matches(local).count(), 1, "{screen}");
+            }
+            assert!(!screen.contains("private-account") && !screen.contains("private-token"));
+            let lines: Vec<_> = screen.lines().collect();
+            assert_eq!(screen.contains("Router"), app.workspace_worker, "{screen}");
+            assert!(lines[lines.len() - 2].contains("[e]"), "{screen}");
+            assert!(lines[lines.len() - 2].contains("[q]"), "{screen}");
+            if !bootstrapping {
+                assert!(screen.contains(super::MCP_URL_MASK), "{screen}");
+            }
+            if app.workspace_worker {
+                assert_eq!(screen.matches("╭────────╮").count(), 1, "{screen}");
+                assert_eq!(screen.matches("╰────────╯").count(), 1, "{screen}");
+                assert!(
+                    lines.iter().any(|row| row.contains("Project") && row.contains("━┥")),
+                    "{screen}"
+                );
+                assert!(!screen.contains("├─") && !screen.contains("┝━"), "{screen}");
+                return screen;
+            }
+            assert_eq!(
+                screen.matches("ChatGPT Web").count() + screen.matches("─ Web").count(),
+                1,
+                "{screen}"
+            );
+
+            let (y, route) = lines.iter().enumerate().find(|(_, row)| {
+                row.contains("ChatGPT Web") || row.contains("─ Web")
+            }).unwrap();
+            let remote_label = if route.contains("ChatGPT Web") { "ChatGPT Web" } else { "Web" };
+            let without_border = |row: &str| {
+                row.trim_matches(['│', '┃', '║']).trim().to_owned()
+            };
+            assert!(without_border(lines[y - 2]).is_empty(), "{screen}");
+            let header = without_border(lines[y - 1]);
+            let labels: Vec<_> = header.split_whitespace().collect();
+            assert_eq!(labels.len(), 2, "{screen}");
+            assert_eq!(labels[0], "MCP", "{screen}");
+            assert!(["ngrok", "ng"].contains(&labels[1]), "{screen}");
+            let line = without_border(route);
+            let nodes: Vec<_> = line.split('─').map(str::trim).filter(|s| !s.is_empty()).collect();
+            assert!(nodes[0] == local || (!full_width && nodes[0] == short), "{screen}");
+            assert_eq!(nodes, [nodes[0], remote_label], "{screen}");
+            let dash = route[..route.find(remote_label).unwrap()].rfind('─').unwrap();
+            let x = terminal_cell_width(&route[..dash]) as u16;
+            let cell = &terminal.backend().buffer()[(x, y as u16)];
+            let waiting = super::DASHBOARD_WAITING_RAIL_COLOR;
+            let expected = if animated {
+                super::dashboard_glow_style(waiting).fg.unwrap()
+            } else {
+                waiting
+            };
+            assert_eq!(cell.fg, expected, "{screen}");
+            assert_eq!(cell.modifier.contains(super::Modifier::BOLD), animated, "{screen}");
+            screen
+        };
+        let set_motion = |app: &mut AppState, event: &str| {
+            app.record_flow("sample-flow", &[event.to_owned()], FlowDirection::Backward);
+            // Stay mid-motion across the draw without relying on wall-clock timing.
+            let segment = app.flows[0].anim_queue.front_mut().unwrap();
+            segment.start_cells = 12;
+            segment.end_cells = 12;
+            segment.ends_ms = segment.started_ms + 5_000;
+        };
+
+        for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+            app.ui_language = language;
+            for (width, height) in [(80, 24), (80, 44), (110, 44), (44, 24)] {
+                for (worker, peer_paths) in [
+                    (false, &peers[..0]),
+                    (true, &peers[..0]),
+                    (true, &peers[..]),
+                ] {
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    app.workspace_worker = worker;
+                    app.dashboard_routing = worker.then(|| DashboardRouting::for_test(peer_paths));
+                    app.router_tunnel_status = worker.then_some(true);
+                    app.flows.clear();
+                    app.remote_connected = false;
+                    let idle = render(&mut terminal, &app, false, false);
+
+                    set_motion(&mut app, "tools/call:preview_read");
+                    let active = render(&mut terminal, &app, true, false);
+                    if width == 110 && !worker {
+                        assert!(active.contains("preview_read"), "{active}");
+                    }
+                    if width == 80 && height == 24 && peer_paths.len() == 2 {
+                        for (phase, screen) in [("idle", idle), ("active", active)] {
+                            let rows: Vec<_> = screen.lines().collect();
+                            let top = rows.iter().position(|row| row.contains("╭────────╮")).unwrap();
+                            let bottom = rows.iter().position(|row| row.contains("╰────────╯")).unwrap();
+                            println!(
+                                "80x24 {} {phase}\n{}",
+                                language.label(),
+                                rows[top..=bottom].join("\n")
+                            );
+                        }
+                    }
+
+                    app.flows.clear();
+                    app.remote_connected = false;
+                    let settled = render(&mut terminal, &app, false, false);
+                    assert!(!settled.contains("preview_read"), "{settled}");
+
+                    if width == 80 && height == 24 {
+                        set_motion(&mut app, "server/discover");
+                        let bootstrap = render(&mut terminal, &app, true, true);
+                        assert!(
+                            bootstrap.lines().next().unwrap().contains(
+                                language.text("MCP bootstrap", "MCP 初始化")
+                            ),
+                            "{bootstrap}"
+                        );
+                        assert!(bootstrap.contains(language.text("Phase", "階段")), "{bootstrap}");
+                    }
+                }
+            }
+        }
+
+        std::fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
@@ -6652,6 +7744,372 @@ async fn run_tui(
 
 // ── Draw main UI ────────────────────────────────────────────
 
+const STATUS_CHOICE_GAP: &str = "  ";
+
+fn status_choices_width<T>(choices: &[(T, &str)]) -> usize {
+    choices
+        .iter()
+        .map(|(_, label)| terminal_cell_width(label))
+        .sum::<usize>()
+        + STATUS_CHOICE_GAP.len() * choices.len().saturating_sub(1)
+}
+
+fn status_choices_line<T: PartialEq>(
+    label: Span<'static>,
+    choices: impl IntoIterator<Item = (T, &'static str)>,
+    selected: T,
+    palette: &theme::Palette,
+) -> Line<'static> {
+    let active = Style::default().fg(palette.primary_fg);
+    let inactive = Style::default().fg(palette.muted_fg);
+    let mut spans = vec![label];
+    for (index, (choice, label)) in choices.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(STATUS_CHOICE_GAP));
+        }
+        spans.push(Span::styled(
+            label,
+            if choice == selected { active } else { inactive },
+        ));
+    }
+    Line::from(spans)
+}
+
+fn dashboard_link_label(
+    name: &'static str,
+    short: &'static str,
+    status: Option<bool>,
+    cells: usize,
+    palette: &theme::Palette,
+) -> Span<'static> {
+    let label = if terminal_cell_width(name) + 2 <= cells {
+        name
+    } else if terminal_cell_width(short) < cells {
+        short
+    } else {
+        ""
+    };
+    let label_width = terminal_cell_width(label);
+    let before = (cells - label_width).div_ceil(2);
+    let fg = match status {
+        Some(true) => palette.success_fg,
+        Some(false) => palette.danger_fg,
+        None => palette.muted_fg,
+    };
+    Span::styled(
+        format!("{}{label}{}", " ".repeat(before), " ".repeat(cells - label_width - before)),
+        Style::default().fg(fg).add_modifier(Modifier::DIM),
+    )
+}
+
+fn dashboard_glow_style(color: Color) -> Style {
+    let Color::Rgb(r, g, b) = color else {
+        unreachable!("dashboard rails use RGB colors");
+    };
+    // Mix with white so the sweep lifts the rail's brightness without changing its hue.
+    let brighten = |channel: u8| {
+        let channel = u16::from(channel);
+        (channel + (255 - channel) * 46 / 100) as u8
+    };
+    Style::default()
+        .fg(Color::Rgb(brighten(r), brighten(g), brighten(b)))
+        .add_modifier(Modifier::BOLD)
+}
+
+fn dashboard_active_cells(
+    motion: Option<DashboardMotion>,
+    links: usize,
+    start: usize,
+    cells: usize,
+) -> usize {
+    motion.map_or(0, |motion| {
+        let count = (motion.lit * links).div_ceil(FLOW_ROW_CELLS).min(links);
+        match motion.direction {
+            FlowDirection::Forward => count.saturating_sub(start).min(cells),
+            FlowDirection::Backward => (start + cells).saturating_sub((links - count).max(start)),
+        }
+    })
+}
+
+fn dashboard_link_stroke(
+    motion: Option<DashboardMotion>,
+    links: usize,
+    start: usize,
+    cells: usize,
+    stroke: &str,
+    idle: Style,
+    active: Style,
+) -> [Span<'static>; 2] {
+    let count = dashboard_active_cells(motion, links, start, cells);
+    let plain = Span::styled(stroke.repeat(cells - count), idle);
+    let glow = Span::styled(stroke.repeat(count), active);
+    if motion.is_some_and(|motion| motion.direction == FlowDirection::Backward) {
+        [plain, glow]
+    } else {
+        [glow, plain]
+    }
+}
+
+fn dashboard_session_color(key: workspace_router::DashboardSessionKey) -> Color {
+    // Compute a muted RGB color from the full ID digest alone. Other sessions
+    // joining, leaving or moving between workspaces cannot change this color.
+    let hue = u16::from_be_bytes([key[0], key[1]]) % (6 * 256);
+    let low = 83 + key[2] % 19;
+    let chroma = 30 + key[3] % 20;
+    let high = low + chroma;
+    let step = ((hue % 256) * u16::from(chroma) / 255) as u8;
+    match hue / 256 {
+        0 => Color::Rgb(high, low + step, low),
+        1 => Color::Rgb(high - step, high, low),
+        2 => Color::Rgb(low, high, low + step),
+        3 => Color::Rgb(low, high - step, high),
+        4 => Color::Rgb(low + step, low, high),
+        _ => Color::Rgb(high, low, high - step),
+    }
+}
+
+fn dashboard_routed_lanes(
+    app: &AppState,
+    palette: &theme::Palette,
+    area: Rect,
+    dashboard: Option<&workspace_router::DashboardRouting>,
+    motion: Option<DashboardMotion>,
+) -> Vec<Line<'static>> {
+    const SESSION_COLUMN: usize = 8;
+    const ROUTER_LABEL: &str = " Router ";
+    const ROUTER_TOP: &str = "╭────────╮";
+    const ROUTER_BOTTOM: &str = "╰────────╯";
+    let width = usize::from(area.width);
+    let indent = 1;
+    let group_padding = 1;
+    let workspace_gap = 2 * group_padding + 1;
+    let session_gap = 2;
+    let router_width = terminal_cell_width(ROUTER_TOP);
+    let router_inner = router_width - 2;
+    let fixed = indent + workspace_gap + router_width + session_gap;
+    let label = |worker: &workspace_router::DashboardWorkspace| {
+        worker
+            .name
+            .clone()
+            .unwrap_or_else(|| app.ui_language.text("Workspace", "工作區").to_owned())
+    };
+    // This worker exists even before the first Router snapshot arrives.
+    let local_worker = workspace_router::DashboardWorkspace {
+        name: workspace_router::dashboard_workspace_name(&app.workspace_root),
+        local: true,
+        sessions: Vec::new(),
+    };
+    let observed = dashboard.map_or(&[][..], |snapshot| snapshot.workspaces.as_slice());
+    let has_local = observed.iter().any(|worker| worker.local);
+    let workers: Vec<_> = std::iter::once(&local_worker)
+        .filter(|_| !has_local)
+        .chain(observed.iter())
+        .collect();
+    let natural_left = workers
+        .iter()
+        .map(|worker| terminal_cell_width(&label(worker)))
+        .max()
+        .unwrap_or(0);
+    let full_workspace = app.ui_language.text("Workspace", "工作區");
+    let short_workspace = app.ui_language.text("WS", "工作區");
+    let full_web = "ChatGPT Web";
+    let natural_full_name_width = natural_left.max(terminal_cell_width(full_workspace));
+    let (workspace_header, web, minimum_links) = if width
+        >= fixed
+            + natural_full_name_width.min(10)
+            + terminal_cell_width(full_web).max(SESSION_COLUMN)
+            + 14
+    {
+        (full_workspace, full_web, 14)
+    } else {
+        (short_workspace, "Web", 6)
+    };
+    // Reserve both header columns even before the first Session binds.
+    let reserved_id_width = terminal_cell_width(web).max(SESSION_COLUMN);
+    let name_width = natural_left
+        .max(terminal_cell_width(workspace_header))
+        .min(width.saturating_sub(fixed + minimum_links + reserved_id_width));
+    let workspace_header = trim_line(workspace_header, name_width);
+    // Use the same span on both sides. Any spare column stays at the margin.
+    let span = width.saturating_sub(fixed + name_width + reserved_id_width).min(40) / 2;
+    let rail_x = indent + name_width + workspace_gap;
+    let router_x = rail_x + span;
+    let id_x = router_x + router_width + span + session_gap;
+    let id_room = width.saturating_sub(id_x);
+    let muted = Style::default().fg(palette.muted_fg);
+    let frame = Style::default().fg(palette.border_fg);
+    let bright = Style::default().fg(palette.primary_fg);
+    let pad = |cells: usize| Span::raw(" ".repeat(cells));
+    let centered = |text: String, style: Style, column_width: usize| {
+        let padding = column_width.saturating_sub(terminal_cell_width(&text));
+        let before = padding / 2;
+        [pad(before), Span::styled(text, style), pad(padding - before)]
+    };
+
+    // Keep the existing lane budget so the compact header frees a row
+    // for the nearby request details instead of making the graph taller.
+    let slots = usize::from(area.height.saturating_sub(9)).max(1);
+    let mut lanes: Vec<_> = workers
+        .iter()
+        .enumerate()
+        .flat_map(|(worker, workspace)| {
+            let idle = std::iter::once((worker, None)).filter(move |_| workspace.sessions.is_empty());
+            let bound = workspace.sessions.iter().filter_map(move |session| {
+                (terminal_cell_width(&session.label) <= id_room).then_some((worker, Some(session)))
+            });
+            idle.chain(bound)
+        })
+        .take(slots)
+        .collect();
+    let total_sessions = dashboard
+        .into_iter()
+        .flat_map(workspace_router::DashboardRouting::sessions)
+        .count();
+    let total_idle = workers.iter().filter(|worker| worker.sessions.is_empty()).count();
+    if lanes.len() == slots && lanes.len() < total_sessions + total_idle {
+        lanes.pop();
+    }
+    let shown_sessions = lanes.iter().filter(|(_, session)| session.is_some()).count();
+    let session_remaining = total_sessions - shown_sessions;
+    let idle_remaining = total_idle - (lanes.len() - shown_sessions);
+    // A collision-extended ID may widen the text column without moving the rail.
+    let id_column_width = lanes
+        .iter()
+        .filter_map(|(_, session)| session.map(|session| terminal_cell_width(&session.label)))
+        .max()
+        .unwrap_or(0)
+        .max(reserved_id_width)
+        .min(id_room.max(terminal_cell_width(web)));
+    let mut header = vec![pad(indent)];
+    header.extend(centered(workspace_header, bright, name_width));
+    header.extend([
+        pad(workspace_gap),
+        dashboard_link_label("MCP", "M", Some(app.server_running), span, palette),
+        Span::styled(ROUTER_TOP, frame),
+        dashboard_link_label("ngrok", "ng", app.router_tunnel_status, span, palette),
+        pad(session_gap),
+    ]);
+    header.extend(centered(web.to_owned(), bright, id_column_width));
+    let title_row = lanes.len().saturating_sub(1) / 2;
+    let mut lines = vec![Line::from(""), Line::from(header)];
+
+    for (index, &(worker_index, session)) in lanes.iter().enumerate() {
+        let same_above = index > 0 && lanes[index - 1].0 == worker_index;
+        let same_below = lanes.get(index + 1).is_some_and(|next| next.0 == worker_index);
+        let worker = workers[worker_index];
+        let label_style = if worker.local { bright } else { muted };
+        let name = if same_above {
+            String::new()
+        } else {
+            trim_line(&label(worker), name_width)
+        };
+        // Keep the group mark beside the name without touching the session rail.
+        let group_mark = if same_above || same_below { "│" } else { " " };
+        let mut row = vec![pad(indent)];
+        row.extend(centered(name, label_style, name_width));
+        row.extend([
+            pad(group_padding),
+            Span::styled(group_mark, muted),
+            pad(group_padding),
+        ]);
+
+        let rail_color = session.map_or(DASHBOARD_WAITING_RAIL_COLOR, |session| {
+            dashboard_session_color(session.key)
+        });
+        let color = Style::default().fg(rail_color);
+        let lit = dashboard_glow_style(rail_color);
+        let activity = session.and_then(|session| motion.filter(|m| m.session == Some(session.key)));
+        // Emphasize this workspace without changing the weight of the vertical frame.
+        let (stroke, left_port, right_port) = if worker.local {
+            ("━", "┥", "┝")
+        } else {
+            ("─", "┤", "├")
+        };
+        let route_cells = span * 2;
+        row.extend(dashboard_link_stroke(activity, route_cells, 0, span, stroke, color, lit));
+        row.push(Span::styled(left_port, frame));
+        row.push(if index == title_row { Span::styled(ROUTER_LABEL, bright) } else { pad(router_inner) });
+        if let Some(session) = session {
+            row.push(Span::styled(right_port, frame));
+            row.extend(dashboard_link_stroke(
+                activity, route_cells, span, span, stroke, color, lit,
+            ));
+            row.push(pad(session_gap));
+            row.extend(centered(session.label.clone(), bright, id_column_width));
+        } else {
+            row.push(Span::styled("│", frame));
+        }
+        lines.push(Line::from(row));
+    }
+    if lanes.is_empty() {
+        lines.push(Line::from(vec![
+            pad(router_x),
+            Span::styled("│", frame),
+            Span::styled(ROUTER_LABEL, bright),
+            Span::styled("│", frame),
+        ]));
+    }
+    lines.push(Line::from(vec![pad(router_x), Span::styled(ROUTER_BOTTOM, frame)]));
+    if session_remaining > 0 || idle_remaining > 0 {
+        let idle_note = if idle_remaining > 0 { format!("+{idle_remaining}") } else { String::new() };
+        let workspace_note_width = name_width.max(terminal_cell_width(&idle_note));
+        let mut row = vec![pad(indent)];
+        row.extend(centered(idle_note, muted, name_width));
+        if session_remaining > 0 {
+            row.push(pad(id_x.saturating_sub(indent + workspace_note_width)));
+            row.extend(centered(format!("+{session_remaining}"), muted, id_column_width));
+        }
+        lines.push(Line::from(row));
+    }
+    lines
+}
+
+fn dashboard_topology_lines(
+    app: &AppState,
+    palette: &theme::Palette,
+    area: Rect,
+    progress: Option<DashboardMotion>,
+) -> Vec<Line<'static>> {
+    if app.workspace_worker {
+        return dashboard_routed_lanes(app, palette, area, app.dashboard_routing.as_ref(), progress);
+    }
+
+    // An explicit standalone port has no shared Router.
+    let language = app.ui_language;
+    let width = usize::from(area.width);
+    let fixed_width = |remote: &str, indent, gap| indent + terminal_cell_width(remote) + 2 * gap;
+    let full_local = language.text("Your computer", "你的電腦");
+    let short_local = language.text("Computer", "電腦");
+    let (local, remote, indent, gap, min_links) =
+        if width >= fixed_width("ChatGPT Web", 2, 1) + 13 + terminal_cell_width(full_local).min(12) {
+            (full_local, "ChatGPT Web", 2, 1, 13)
+        } else if width >= fixed_width("Web", 2, 1) + 13 + terminal_cell_width(short_local).min(8) {
+            (short_local, "Web", 2, 1, 13)
+        } else {
+            ("PC", "Web", 0, 0, 8)
+        };
+    let name_room = width.saturating_sub(fixed_width(remote, indent, gap) + min_links);
+    let local = trim_line(local, name_room);
+    let local_width = terminal_cell_width(&local);
+    let span = width.saturating_sub(fixed_width(remote, indent, gap) + local_width).min(40) / 2;
+    let links = span * 2;
+    let normal = Style::default().fg(palette.primary_fg);
+    let waiting = Style::default().fg(DASHBOARD_WAITING_RAIL_COLOR);
+    let lit = dashboard_glow_style(DASHBOARD_WAITING_RAIL_COLOR);
+    let pad = |cells| Span::raw(" ".repeat(cells));
+    let mut axes = vec![pad(indent), Span::styled(local, normal), pad(gap)];
+    axes.extend(dashboard_link_stroke(progress, links, 0, span, "─", waiting, lit));
+    axes.extend(dashboard_link_stroke(progress, links, span, span, "─", waiting, lit));
+    axes.extend([pad(gap), Span::styled(remote, normal)]);
+
+    let header = vec![
+        pad(indent + local_width + gap),
+        dashboard_link_label("MCP", "M", Some(app.server_running), span, palette),
+        dashboard_link_label("ngrok", "ng", Some(app.ngrok_running), span, palette),
+    ];
+    vec![Line::from(""), Line::from(header), Line::from(axes)]
+}
+
 fn draw_ui(
     f: &mut Frame,
     app: &AppState,
@@ -6679,51 +8137,59 @@ fn draw_ui(
         .filter(|flow| should_display_flow_row(flow, app.remote_connected))
         .count() as u16;
     let show_guide = should_show_connect_guide(app, now_millis);
-    let show_flow_panel = !show_guide;
     let bootstrap_status_flow = active_bootstrap_status_flow(app, now_millis);
-    let logs_min_height = if show_guide { 3 } else { 5 };
-    let max_status_height = area.height.saturating_sub(6 + logs_min_height).max(17);
+    let show_dashboard = !show_guide && bootstrap_status_flow.is_none();
+    let logs_min_height = if show_guide || show_dashboard { 3 } else { 5 };
+    // Reserve the bottom first, so status, logs and animation cannot move it.
+    let footer_height = if area.height >= 3 { 3 } else { area.height.min(1) };
+    let body_height = area.height - footer_height;
+    let max_status_height = body_height.saturating_sub(logs_min_height).max(17);
     // Keep the main panel deterministic: mascot size must not drive layout.
-    let status_height = STATUS_PANEL_HEIGHT.min(max_status_height);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(status_height),
-            Constraint::Length(3),
-            Constraint::Min(logs_min_height),
-        ])
-        .split(area);
-
-    // ── Header ──
-    draw_tui_header(
-        f,
-        chunks[0],
-        &palette,
-        ui_language.text(
-            "CatDesk - Turns ChatGPT Web into a coding agent =w=",
-            "CatDesk - 讓 ChatGPT Web 變成程式代理 =w=",
-        ),
+    let status_height_limit = STATUS_PANEL_HEIGHT + if show_dashboard { 4 } else { 0 };
+    let status_height = status_height_limit.min(max_status_height).min(body_height);
+    let status_area = Rect::new(area.x, area.y, area.width, status_height);
+    let logs_area = Rect::new(
+        area.x,
+        status_area.bottom(),
+        area.width,
+        body_height - status_height,
     );
+    let footer_area = Rect::new(area.x, logs_area.bottom(), area.width, footer_height);
+
+    let show_mascot = area.width >= 120;
+    let status_columns = if show_mascot {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(TUI_MASCOT_BLOCK_WIDTH),
+            ])
+            .split(status_area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0)])
+            .split(status_area)
+    };
+    let status_title = if show_guide {
+        ui_language.text(" What to do next? ", " 接下來怎麼做？ ")
+    } else if bootstrap_status_flow.is_some() {
+        ui_language.text(" MCP bootstrap ", " MCP 初始化 ")
+    } else {
+        ui_language.text(" Status ", " 狀態 ")
+    };
+    let status_block = Block::default()
+        .title(status_title)
+        .borders(Borders::ALL)
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.border_fg));
+    let status_inner = status_block.inner(status_columns[0]);
+    let status_content = status_inner.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
 
     // ── Status ──
-    let mode_label = app.mode.label_for(ui_language);
-    let tool_mode_label = app.tool_mode.label_for(ui_language);
-    let server_status = if app.server_running {
-        if ui_language.is_traditional_chinese() {
-            format!("執行中（連接埠 {}）", app.port)
-        } else {
-            format!("RUNNING (port {})", app.port)
-        }
-    } else {
-        ui_language.text("STOPPED", "已停止").into()
-    };
-    let ngrok_status: &str = if app.ngrok_running {
-        ui_language.text("RUNNING", "執行中")
-    } else {
-        ui_language.text("STOPPED", "已停止")
-    };
     let devtools_status: &str = if app.devtools_running {
         ui_language.text("RUNNING", "執行中")
     } else if app.mode.browser_enabled() {
@@ -6765,37 +8231,41 @@ fn draw_ui(
             })
         })
         .unwrap_or_else(|| "--".into());
-    let computer_role_style = Style::default()
-        .fg(if app.server_running {
-            palette.success_fg
-        } else {
-            palette.muted_fg
-        })
-        .add_modifier(Modifier::BOLD);
-    let chatgpt_role_style = Style::default()
-        .fg(if app.remote_connected {
-            palette.success_fg
-        } else {
-            palette.muted_fg
-        })
-        .add_modifier(Modifier::BOLD);
     let flow_meta_style = Style::default()
         .fg(palette.info_fg)
         .add_modifier(Modifier::BOLD);
-    let lane_for = |active: bool, flow: Option<&FlowLane>| -> Vec<Span<'static>> {
-        flow_lane_spans(active, flow, &palette, now_millis)
-    };
     let status_label_style = Style::default()
         .fg(palette.primary_fg)
         .add_modifier(Modifier::BOLD);
-    let status_label = |label: &'static str| -> Span<'static> {
+    let label_with_width = |label: &'static str, width| {
         Span::styled(
-            format!("  {} ", pad_right_to_cell_width(label, STATUS_LABEL_WIDTH)),
+            format!("  {} ", pad_right_to_cell_width(label, width)),
             status_label_style,
         )
     };
+    let status_label = |label| label_with_width(label, STATUS_LABEL_WIDTH);
+    let mode_title = ui_language.text("Mode", "模式");
+    let tool_mode_title = ui_language.text("Tool mode", "工具模式");
+    let modes = startup_mode_labels(ui_language);
+    let tool_modes = [ToolMode::MultiTools, ToolMode::ReadOnly]
+        .map(|mode| (mode, mode.label_for(ui_language)));
+    let status_width = usize::from(status_content.width);
+    let mode_width = status_choices_width(&modes);
+    let tool_mode_width = status_choices_width(&tool_modes);
+    // Keep the two choice rows aligned; reclaim label padding before
+    // shortening the mode names on a narrow terminal.
+    let choice_label_width = if STATUS_LABEL_WIDTH + 3 + mode_width.max(tool_mode_width) <= status_width {
+        STATUS_LABEL_WIDTH
+    } else {
+        terminal_cell_width(mode_title).max(terminal_cell_width(tool_mode_title))
+    };
+    let modes = if choice_label_width + 3 + mode_width <= status_width {
+        modes
+    } else {
+        modes.map(|(mode, _)| (mode, mode.label_for(ui_language)))
+    };
     let status_content_height = status_height.saturating_sub(4) as usize;
-    let flow_block_lines = 3;
+    let flow_block_lines = 2;
 
     let all_time_usage_totals = app.all_time_usage_totals();
     let session_usage_cost_usd =
@@ -6810,46 +8280,18 @@ fn draw_ui(
         Instant::now(),
     );
     let mut status_lines: Vec<Line> = vec![
-        Line::from(vec![
-            status_label(ui_language.text("Mode", "模式")),
-            Span::styled(
-                mode_label,
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            status_label(ui_language.text("Tool mode", "工具模式")),
-            Span::styled(
-                tool_mode_label,
-                Style::default()
-                    .fg(palette.secondary_fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            status_label(ui_language.text("Server", "伺服器")),
-            Span::styled(
-                &server_status,
-                Style::default().fg(if app.server_running {
-                    palette.success_fg
-                } else {
-                    palette.danger_fg
-                }),
-            ),
-        ]),
-        Line::from(vec![
-            status_label("ngrok"),
-            Span::styled(
-                ngrok_status,
-                Style::default().fg(if app.ngrok_running {
-                    palette.success_fg
-                } else {
-                    palette.danger_fg
-                }),
-            ),
-        ]),
+        status_choices_line(
+            label_with_width(mode_title, choice_label_width),
+            modes,
+            app.mode,
+            &palette,
+        ),
+        status_choices_line(
+            label_with_width(tool_mode_title, choice_label_width),
+            tool_modes,
+            app.tool_mode,
+            &palette,
+        ),
         Line::from(vec![
             status_label("DevTools"),
             Span::styled(
@@ -6918,13 +8360,15 @@ fn draw_ui(
             }
             Line::from(spans)
         },
-        Line::from(vec![
-            status_label(ui_language.text("Workspace", "工作區")),
-            Span::styled(
-                &*app.workspace_root,
-                Style::default().fg(palette.secondary_fg),
-            ),
-        ]),
+    ];
+    status_lines.push(Line::from(vec![
+        status_label(ui_language.text("Workspace", "工作區")),
+        Span::styled(
+            &*app.workspace_root,
+            Style::default().fg(palette.secondary_fg),
+        ),
+    ]));
+    status_lines.extend([
         {
             let mut spans = vec![status_label(
                 ui_language.text("Remote connected", "遠端已連線"),
@@ -6960,7 +8404,7 @@ fn draw_ui(
             &usage_widths,
             ui_language,
         ),
-    ];
+    ]);
 
     if !show_guide {
         status_lines.push(Line::from(vec![
@@ -6994,71 +8438,57 @@ fn draw_ui(
         ]));
     }
 
-    let visible_flow_slots = if show_flow_panel {
-        status_content_height.saturating_sub(status_lines.len() + 1) / flow_block_lines.max(1)
-    } else {
-        0
-    };
+    let mut bottom_topology = None;
+    if show_dashboard {
+        let progress = app.flows.iter().find_map(|flow| flow_topology_progress(flow, now_millis));
+        // One row below the graph belongs to the current tool name.
+        let topology_area = Rect {
+            height: status_content.height.saturating_sub(1),
+            ..status_content
+        };
+        let topology = dashboard_topology_lines(app, &palette, topology_area, progress);
+        if status_lines.len() + topology.len() < status_content_height
+            && status_lines.iter().all(|line| line.width() <= status_width)
+        {
+            status_lines.extend(topology);
+        } else {
+            // Keep the graph and the tool name together below wrapping metadata.
+            bottom_topology = Some(topology);
+        }
+    }
 
-    if show_flow_panel && visible_flow_slots > 0 {
-        status_lines.push(Line::from(""));
+    let flow_room = match &bottom_topology {
+        Some(topology) => status_content_height.saturating_sub(topology.len()).min(1),
+        None => status_content_height.saturating_sub(status_lines.len()),
+    };
+    if show_dashboard && flow_room > 0 {
+        let lines = bottom_topology.as_mut().unwrap_or(&mut status_lines);
+        let call_line = |text: &str| {
+            let text = trim_line(text, FLOW_ROW_CELLS.min(status_width.saturating_sub(4)));
+            let offset = flow_call_offset(&text, flow_lane_left_label(ui_language));
+            let indent = (4 + offset.len()).min(status_width.saturating_sub(terminal_cell_width(&text)));
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(text, flow_meta_style),
+            ])
+        };
+        // Keep one tool name even when there's no room for its telemetry.
+        let flow_gap = usize::from(flow_room > flow_block_lines);
+        let has_telemetry = flow_room >= flow_block_lines;
+        let visible_flow_slots = ((flow_room - flow_gap) / flow_block_lines).max(1);
+        if flow_gap != 0 {
+            lines.push(Line::from(""));
+        }
         if visible_flow_count == 0 {
             let call_text = if app.remote_connected {
                 ui_language.text("awaiting request", "等待請求")
             } else {
                 ui_language.text("awaiting connection", "等待連線")
             };
-            let call_offset = flow_call_offset(call_text, flow_lane_left_label(ui_language));
-            status_lines.push(Line::from(vec![
-                Span::styled("    ", Style::default().fg(palette.muted_fg)),
-                Span::styled(call_offset, Style::default().fg(palette.muted_fg)),
-                Span::styled(call_text, flow_meta_style),
-            ]));
-            let lane = lane_for(false, None);
-            let mut row = vec![
-                Span::styled("    ", Style::default().fg(palette.muted_fg)),
-                Span::styled(flow_lane_left_label(ui_language), computer_role_style),
-            ];
-            row.extend(lane);
-            row.push(Span::styled("ChatGPT Web", chatgpt_role_style));
-            status_lines.push(Line::from(row));
-            status_lines.push(flow_telemetry_line(
-                None,
-                app.request_count,
-                app.last_tool_call_ms,
-                now_millis,
-                &palette,
-                ui_language,
-            ));
-        } else {
-            for flow in app
-                .flows
-                .iter()
-                .filter(|flow| should_display_flow_row(flow, app.remote_connected))
-                .take(visible_flow_slots)
-            {
-                let latest_action = latest_flow_action(flow);
-                let call_text = trim_line(&latest_action, FLOW_ROW_CELLS);
-                let call_offset = flow_call_offset(&call_text, flow_lane_left_label(ui_language));
-                status_lines.push(Line::from(vec![
-                    Span::styled("    ", Style::default().fg(palette.muted_fg)),
-                    Span::styled(call_offset, Style::default().fg(palette.muted_fg)),
-                    Span::styled(call_text, flow_meta_style),
-                ]));
-                let closing = flow.closing_started_ms.is_some();
-                let lane_active = closing
-                    || !flow.anim_queue.is_empty()
-                    || (app.server_running && app.ngrok_running && app.remote_connected);
-                let lane = lane_for(lane_active, Some(flow));
-                let mut row = vec![
-                    Span::styled("    ", Style::default().fg(palette.muted_fg)),
-                    Span::styled(flow_lane_left_label(ui_language), computer_role_style),
-                ];
-                row.extend(lane);
-                row.push(Span::styled("ChatGPT Web", chatgpt_role_style));
-                status_lines.push(Line::from(row));
-                status_lines.push(flow_telemetry_line(
-                    flow.turn_usage.as_ref(),
+            lines.push(call_line(call_text));
+            if has_telemetry {
+                lines.push(flow_telemetry_line(
+                    None,
                     app.request_count,
                     app.last_tool_call_ms,
                     now_millis,
@@ -7066,11 +8496,30 @@ fn draw_ui(
                     ui_language,
                 ));
             }
+        } else {
+            for flow in app
+                .flows
+                .iter()
+                .filter(|flow| should_display_flow_row(flow, app.remote_connected))
+                .take(visible_flow_slots)
+            {
+                lines.push(call_line(&latest_flow_action(flow)));
+                if has_telemetry {
+                    lines.push(flow_telemetry_line(
+                        flow.turn_usage.as_ref(),
+                        app.request_count,
+                        app.last_tool_call_ms,
+                        now_millis,
+                        &palette,
+                        ui_language,
+                    ));
+                }
+            }
         }
     }
 
     if let Some(flow) = bootstrap_status_flow {
-        status_lines = flow_bootstrap_status_lines(app, flow, &palette, now_millis);
+        status_lines = flow_bootstrap_status_lines(app, flow, &palette, status_content, now_millis);
     }
 
     let guide_step_style = Style::default()
@@ -7260,34 +8709,6 @@ fn draw_ui(
         status_lines = guide_lines;
     }
 
-    let show_mascot = area.width >= 120;
-    let status_columns = if show_mascot {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Min(0),
-                Constraint::Length(TUI_MASCOT_BLOCK_WIDTH),
-            ])
-            .split(chunks[1])
-    } else {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(0)])
-            .split(chunks[1])
-    };
-    let status_title = if show_guide {
-        ui_language.text(" What to do next? ", " 接下來怎麼做？ ")
-    } else if bootstrap_status_flow.is_some() {
-        ui_language.text(" MCP bootstrap ", " MCP 初始化 ")
-    } else {
-        ui_language.text(" Status ", " 狀態 ")
-    };
-    let status_block = Block::default()
-        .title(status_title)
-        .borders(Borders::ALL)
-        .border_type(palette.border_type)
-        .border_style(Style::default().fg(palette.border_fg));
-    let status_inner = status_block.inner(status_columns[0]);
     f.render_widget(status_block, status_columns[0]);
     if show_mascot {
         let mascot_block = Block::default()
@@ -7305,36 +8726,27 @@ fn draw_ui(
         f.render_widget(mascot, mascot_inner);
     }
 
-    let status_content = status_inner.inner(Margin {
-        horizontal: 2,
-        vertical: 1,
-    });
-    let status = Paragraph::new(status_lines).wrap(Wrap { trim: false });
-    f.render_widget(status, status_content);
-
-    // ── Keys ──
-    let key_spans = vec![
-        Span::styled("  [q]", Style::default().fg(palette.danger_fg)),
-        Span::raw(ui_language.text(" Quit  ", " 離開  ")),
-        Span::styled("[Up/Down/Wheel]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" Scroll  ", " 捲動  ")),
-        Span::styled("[End]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" Latest  ", " 最新  ")),
-        Span::styled("[e]", Style::default().fg(palette.key_fg)),
-        Span::raw(ui_language.text(" Export logs", " 匯出紀錄")),
-    ];
-    let keys = Paragraph::new(Line::from(key_spans)).block(
-        Block::default()
-            .title(ui_language.text(" Keys ", " 按鍵 "))
-            .borders(Borders::ALL)
-            .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
+    let metadata_height = status_content.height.saturating_sub(
+        bottom_topology.as_ref().map_or(0, |lines| lines.len() as u16),
     );
-    f.render_widget(keys, chunks[2]);
+    let metadata_area = Rect {
+        height: metadata_height,
+        ..status_content
+    };
+    let status = Paragraph::new(status_lines).wrap(Wrap { trim: false });
+    f.render_widget(status, metadata_area);
+    if let Some(topology) = bottom_topology {
+        let topology_area = Rect {
+            y: metadata_area.bottom(),
+            height: status_content.height - metadata_height,
+            ..status_content
+        };
+        f.render_widget(Paragraph::new(topology), topology_area);
+    }
 
     // ── Logs ──
     const LOG_PREFIX_WIDTH: usize = 16;
-    let log_content_width = chunks[3].width.saturating_sub(2) as usize;
+    let log_content_width = logs_area.width.saturating_sub(2) as usize;
     let message_width = log_content_width.saturating_sub(LOG_PREFIX_WIDTH).max(1);
     let mut log_rows: Vec<(u64, ListItem<'static>)> = Vec::new();
     for entry in &app.logs {
@@ -7369,7 +8781,7 @@ fn draw_ui(
         }
     }
 
-    let visible_height = chunks[3].height.saturating_sub(2) as usize;
+    let visible_height = logs_area.height.saturating_sub(2) as usize;
     let total = log_rows.len();
     let max_scroll = total.saturating_sub(visible_height);
     let effective_scroll = if log_follow_tail {
@@ -7386,7 +8798,7 @@ fn draw_ui(
     *log_view = Some(LogView {
         max_scroll,
         effective_scroll,
-        area: chunks[3],
+        area: logs_area,
         visible_log_ids,
     });
     let visible_items: Vec<ListItem> = log_rows
@@ -7402,10 +8814,67 @@ fn draw_ui(
             .border_type(palette.border_type)
             .border_style(Style::default().fg(palette.border_fg)),
     );
-    f.render_widget(logs, chunks[3]);
+    f.render_widget(logs, logs_area);
+    draw_dashboard_footer(f, footer_area, &palette, ui_language);
 
     // ── Floating toast (top-most layer) ──
     if let Some((msg, pos)) = toast {
         render_toast(f, palette, msg, pos);
+    }
+}
+
+fn draw_dashboard_footer(
+    f: &mut Frame,
+    area: Rect,
+    palette: &theme::Palette,
+    language: UiLanguage,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let inner = if area.height >= 3 {
+        let block = Block::default()
+            .title(language.text(" Keys ", " 按鍵 "))
+            .borders(Borders::ALL)
+            .border_type(palette.border_type)
+            .border_style(Style::default().fg(palette.border_fg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+    // Keep the same two-cell right inset as the launcher. At very small
+    // widths, spend those cells on the key hints instead.
+    let row = if inner.width >= 22 {
+        Rect::new(inner.x + 1, inner.y, inner.width - 3, 1)
+    } else {
+        inner
+    };
+    let key = Style::default().fg(palette.key_fg);
+    let quit = Style::default().fg(palette.danger_fg);
+    let shortcuts = Line::from(vec![
+        Span::styled("[q]", quit),
+        Span::raw(language.text(" Quit ", " 離開 ")),
+        Span::styled("[Up/Down/Wheel]", key),
+        Span::raw(language.text(" Scroll ", " 捲動 ")),
+        Span::styled("[End]", key),
+        Span::raw(language.text(" Latest ", " 最新 ")),
+        Span::styled("[e]", key),
+        Span::raw(language.text(" Export logs", " 匯出紀錄")),
+    ]);
+    let width = usize::from(row.width);
+    let shortcuts_width = shortcuts.width();
+    if width >= shortcuts_width {
+        f.render_widget(Paragraph::new(shortcuts), row);
+        draw_footer_version(f, row, palette, shortcuts_width + 1);
+    } else {
+        let compact = "[q] [Up/Down/Wheel] [End] [e]";
+        let hints = if width >= terminal_cell_width(compact) {
+            compact
+        } else {
+            "[q] [↑↓] [End] [e]"
+        };
+        f.render_widget(Paragraph::new(Line::styled(hints, key)), row);
     }
 }

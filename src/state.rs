@@ -27,6 +27,7 @@ pub struct LogEntry {
 #[derive(Clone)]
 pub struct FlowLane {
     pub flow_id: String,
+    pub(crate) dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
     pub short_id: String,
     pub events: Vec<String>,
     pub turn_usage: Option<UsageTotals>,
@@ -556,6 +557,7 @@ pub enum ServerUiEvent {
     SetRemoteConnected(bool),
     RecordFlow {
         flow_id: String,
+        dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
         events: Vec<String>,
         direction: FlowDirection,
     },
@@ -697,6 +699,8 @@ pub struct AppState {
     pub workspace_root: String,
     pub workspace_worker: bool,
     pub workspace_router: bool,
+    pub(crate) dashboard_routing: Option<crate::workspace_router::DashboardRouting>,
+    pub(crate) router_tunnel_status: Option<bool>,
     pub mascot_seed: u64,
     pub partner_binagotchy_seed: Option<String>,
     pub set_catdesk_as_co_author: bool,
@@ -1060,6 +1064,8 @@ impl AppState {
             workspace_root,
             workspace_worker: false,
             workspace_router: false,
+            dashboard_routing: None,
+            router_tunnel_status: None,
             detected_browsers: Vec::new(),
             selected_browser: config.selected_browser,
             logs: Vec::new(),
@@ -1274,10 +1280,21 @@ impl AppState {
             }
             ServerUiEvent::RecordFlow {
                 flow_id,
+                dashboard_session,
                 events,
                 direction,
             } => {
+                if let Some(flow) = self.flows.iter_mut().find(|flow| flow.flow_id == flow_id)
+                    && flow.dashboard_session != dashboard_session
+                {
+                    flow.anim_queue.clear();
+                }
                 self.record_flow(&flow_id, &events, direction);
+                if !events.is_empty()
+                    && let Some(flow) = self.flows.first_mut()
+                {
+                    flow.dashboard_session = dashboard_session;
+                }
             }
             ServerUiEvent::RecordBootstrapDiscoverResponse { flow_id, success } => {
                 self.record_bootstrap_discover_response(&flow_id, success);
@@ -1379,6 +1396,7 @@ impl AppState {
             0,
             FlowLane {
                 flow_id: flow_id.to_string(),
+                dashboard_session: None,
                 short_id: short_flow_id(flow_id),
                 events: trimmed,
                 turn_usage: None,
