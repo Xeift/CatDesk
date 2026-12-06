@@ -6,6 +6,7 @@ mod command_jobs;
 mod devtools;
 mod file_lock;
 mod handoff;
+mod instruction_model;
 #[cfg(target_os = "linux")]
 mod linux_sandbox;
 mod macos_terminal;
@@ -54,7 +55,6 @@ use tokio::sync::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const FLOW_ROW_CELLS: usize = FLOW_ANIM_CELLS;
-const FLOW_LANE_LEFT_LABEL: &str = "Your computer ";
 const REMOTE_CONNECT_UI_GRACE_MS: u128 = 8_000;
 const UI_POLL_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const WORKSPACE_SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -924,14 +924,17 @@ fn usage_line(
     Line::from(spans)
 }
 
-fn flow_lane_left_label(ui_language: UiLanguage) -> &'static str {
-    ui_language.text(FLOW_LANE_LEFT_LABEL, "你的電腦 ")
-}
-
-fn flow_call_offset(text: &str, left_label: &str) -> String {
-    let text_width = terminal_cell_width(text);
-    let centered_in_lane = FLOW_ROW_CELLS.saturating_sub(text_width) / 2;
-    " ".repeat(terminal_cell_width(left_label) + centered_in_lane)
+fn center_dashboard_detail(
+    mut line: Line<'static>,
+    center_x: usize,
+    available_width: usize,
+) -> Line<'static> {
+    let width = line.width();
+    let left = center_x
+        .saturating_sub(width.div_ceil(2))
+        .min(available_width.saturating_sub(width));
+    line.spans.insert(0, Span::raw(" ".repeat(left)));
+    line
 }
 
 fn format_last_tool_call_elapsed(last_tool_call_ms: Option<u128>, now_millis: u128) -> String {
@@ -952,7 +955,6 @@ fn flow_telemetry_line(
     last_tool_call_ms: Option<u128>,
     now_millis: u128,
     palette: &Palette,
-    ui_language: UiLanguage,
 ) -> Line<'static> {
     let label_style = Style::default().fg(palette.muted_fg);
     let value_style = Style::default()
@@ -979,13 +981,6 @@ fn flow_telemetry_line(
     let cost_field = format!("{cost:<FLOW_TELEMETRY_COST_WIDTH$}");
     let request_field = format!("{request_count:<FLOW_TELEMETRY_REQUEST_WIDTH$}");
     let elapsed_field = format!("{elapsed:>FLOW_TELEMETRY_ELAPSED_WIDTH$}");
-    let telemetry_text = format!(
-        "↓{input_field}  ↑{output_field}  ${cost_field}  ⟨Req {request_field}· {elapsed_field}⟩"
-    );
-    let indent = format!(
-        "    {}",
-        flow_call_offset(&telemetry_text, flow_lane_left_label(ui_language))
-    );
 
     let usage_style = if usage.is_some() {
         value_style
@@ -999,7 +994,6 @@ fn flow_telemetry_line(
     };
 
     Line::from(vec![
-        Span::raw(indent),
         Span::styled("↓", label_style),
         Span::styled(input_field, usage_style),
         Span::raw("  "),
@@ -1327,8 +1321,14 @@ fn flow_bootstrap_status_lines(
     } else {
         ui_language.text("Connector bootstrap in progress", "Connector 初始化進行中")
     };
-    let call_text = trim_line(&action_label, FLOW_ROW_CELLS);
-    let call_offset = flow_call_offset(&call_text, flow_lane_left_label(ui_language));
+    let topology = dashboard_topology_lines(
+        app,
+        palette,
+        area,
+        flow_topology_progress(flow, now_millis),
+    );
+    let width = usize::from(area.width);
+    let call_text = trim_line(&action_label, FLOW_ROW_CELLS.min(width));
 
     let mut lines = vec![
         Line::from(Span::styled(
@@ -1338,23 +1338,16 @@ fn flow_bootstrap_status_lines(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(vec![
-            Span::styled("  ", Style::default().fg(palette.muted_fg)),
-            Span::styled(call_offset, Style::default().fg(palette.muted_fg)),
-            Span::styled(
+        center_dashboard_detail(
+            Line::styled(
                 call_text,
-                Style::default()
-                    .fg(palette.info_fg)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(palette.info_fg).add_modifier(Modifier::BOLD),
             ),
-        ]),
+            topology.center_x,
+            width,
+        ),
     ];
-    lines.extend(dashboard_topology_lines(
-        app,
-        palette,
-        area,
-        flow_topology_progress(flow, now_millis),
-    ));
+    lines.extend(topology.lines);
     lines.push(Line::from(""));
     lines.extend(flow_phase_lines(
         Some(flow),
@@ -3752,7 +3745,6 @@ mod tests {
             Some(10_000),
             91_600,
             &palette,
-            UiLanguage::English,
         );
         let text = line
             .spans
@@ -3779,13 +3771,10 @@ mod tests {
         };
 
         let line_text = |usage: &super::state::UsageTotals, requests, now_millis| {
-            super::flow_telemetry_line(
-                Some(usage),
-                requests,
-                Some(10_000),
-                now_millis,
-                &palette,
-                UiLanguage::English,
+            super::center_dashboard_detail(
+                super::flow_telemetry_line(Some(usage), requests, Some(10_000), now_millis, &palette),
+                34,
+                80,
             )
             .spans
             .iter()
@@ -4507,11 +4496,23 @@ mod tests {
         super::workspace_router::DashboardSession {
             key: super::workspace_router::dashboard_session_key(label),
             label: label.into(),
+            instruction: None,
+        }
+    }
+
+    fn dashboard_test_instruction(
+        model_name: &str,
+        environment: super::instruction_model::Environment,
+    ) -> super::workspace_router::DashboardInstruction {
+        super::workspace_router::DashboardInstruction {
+            model_name: model_name.into(),
+            environment,
         }
     }
 
     #[test]
     fn dashboard_connects_colored_routes_to_aligned_ports_on_one_router() {
+        use super::instruction_model::Environment;
         use super::state::{FlowDirection, ServerUiEvent};
         use super::workspace_router::{
             DashboardRouting, DashboardWorkspace, dashboard_session_key,
@@ -4551,6 +4552,13 @@ mod tests {
                 },
             ],
         });
+        let workspaces = &mut app.dashboard_routing.as_mut().unwrap().workspaces;
+        workspaces[0].sessions[0].instruction =
+            Some(dashboard_test_instruction("GPT-6.2 Astra", Environment::Dot));
+        workspaces[0].sessions[1].instruction =
+            Some(dashboard_test_instruction("Unknown", Environment::Chat));
+        workspaces[1].sessions[0].instruction =
+            Some(dashboard_test_instruction("vendor/model-123", Environment::Work));
         app.apply_server_ui_event(ServerUiEvent::RecordFlow {
             flow_id: "session-activity-test".into(),
             dashboard_session: Some(dashboard_session_key("Hn4Q8rB")),
@@ -4590,11 +4598,13 @@ mod tests {
                     .enumerate()
                     .find(|(_, row)| row.contains("╭────────╮"))
                     .unwrap_or_else(|| panic!("missing route header:\n{screen}"));
-                let (workspace_title, mcp, ngrok, web) = if width >= 80 {
-                    (language.text("Workspace", "工作區"), "MCP", "ngrok", "ChatGPT Web")
+                let (workspace_title, mcp, ngrok) = if width >= 80 {
+                    (language.text("Workspace", "工作區"), "MCP", "ngrok")
                 } else {
-                    (language.text("WS", "工作區"), "M", "ng", "Web")
+                    (language.text("WS", "工作區"), "M", "ng")
                 };
+                let remote = "ChatGPT";
+                assert!(!header.contains("ChatGPT Web"), "{screen}");
                 let router_start = header.find("╭────────╮").unwrap();
                 let router_x = terminal_cell_width(&header[..router_start]);
                 let router_end = router_x + terminal_cell_width("╭────────╮") - 1;
@@ -4607,14 +4617,19 @@ mod tests {
                 );
                 let right_header = &header[router_start + "╭────────╮".len()..];
                 assert!(right_header.trim_start().starts_with(ngrok), "{screen}");
-                let web_x = terminal_cell_width(&header[..header.rfind(web).unwrap()]);
+                let remote_x = terminal_cell_width(&header[..header.rfind(remote).unwrap()]);
                 let buffer = terminal.backend().buffer();
                 for label in [mcp, ngrok] {
                     let x = terminal_cell_width(&header[..header.rfind(label).unwrap()]);
                     let caption = &buffer[(x as u16, y as u16)];
                     assert!(caption.modifier.contains(super::Modifier::DIM), "{screen}");
                 }
-                assert!(!buffer[(web_x as u16, y as u16)].modifier.contains(super::Modifier::DIM), "{screen}");
+                assert!(
+                    !buffer[(remote_x as u16, y as u16)]
+                        .modifier
+                        .contains(super::Modifier::DIM),
+                    "{screen}"
+                );
                 assert_eq!(
                     terminal_cell_width(&rows[y + 5][..rows[y + 5].find("╰────────╯").unwrap()]),
                     router_x,
@@ -4655,8 +4670,8 @@ mod tests {
                     assert_eq!(terminal_cell_width(&lane[..right_port]), router_end, "{screen}");
                     let session_x = terminal_cell_width(&lane[..lane.find(prefix).unwrap()]);
                     let session_center = 2 * session_x + terminal_cell_width(prefix);
-                    let web_center = 2 * web_x + terminal_cell_width(web);
-                    assert!(session_center.abs_diff(web_center) <= 1, "{screen}");
+                    let remote_center = 2 * remote_x + terminal_cell_width(remote);
+                    assert!(session_center.abs_diff(remote_center) <= 1, "{screen}");
                     let buffer = terminal.backend().buffer();
                     let rail_color = super::dashboard_session_color(dashboard_session_key(prefix));
                     assert!(colors.insert(rail_color), "{screen}");
@@ -4678,6 +4693,28 @@ mod tests {
                         assert!(!cell.modifier.contains(super::Modifier::BOLD), "{screen}");
                     }
                     assert_eq!(buffer[(session_x as u16, row as u16)].fg, palette.primary_fg, "{screen}");
+                }
+                for (offset, label, environment) in [
+                    (1, "Hn4Q8rA (GPT-6.2 Astra · Dot)", "Dot"),
+                    (2, "Hn4Q8rB (Unknown · Chat)", "Chat"),
+                    (3, "7Mcf3D (vendor/model-123 · Work)", "Work"),
+                ] {
+                    let row = rows[y + offset];
+                    if width >= 80 {
+                        let start = row
+                            .find(label)
+                            .unwrap_or_else(|| panic!("{label}: {screen}"));
+                        let open_paren = start + label.find('(').unwrap();
+                        let environment_position = start + label.rfind(environment).unwrap();
+                        for position in [open_paren, environment_position] {
+                            let x = terminal_cell_width(&row[..position]) as u16;
+                            let cell = &buffer[(x, (y + offset) as u16)];
+                            assert_eq!(cell.fg, palette.muted_fg);
+                            assert!(!cell.modifier.contains(super::Modifier::BOLD), "{screen}");
+                        }
+                    } else {
+                        assert!(!row.contains('('), "{screen}");
+                    }
                 }
                 let idle = rows[y + 4];
                 assert!(idle.contains("w2") && idle.contains("─┤        │"), "{screen}");
@@ -4778,12 +4815,13 @@ mod tests {
         dashboard.workspaces[0].sessions.push(DashboardSession {
             key: [4; 32],
             label: "Original".into(),
+            instruction: None,
         });
 
         let paint = |routing: &DashboardRouting, label: &str| {
             let lines = super::dashboard_routed_lanes(
                 &app, &palette, Rect::new(0, 0, 74, 14), Some(routing), None,
-            );
+            ).lines;
             let lane = lines
                 .iter()
                 .find(|line| line.spans.iter().any(|span| span.content == label))
@@ -4809,6 +4847,7 @@ mod tests {
         dashboard.workspaces[0].sessions.push(DashboardSession {
             key: neighbor,
             label: "Neighbor".into(),
+            instruction: None,
         });
         assert_eq!(paint(&dashboard, "Original"), original);
         assert_ne!(paint(&dashboard, "Neighbor"), original);
@@ -4857,7 +4896,7 @@ mod tests {
             for width in [38, 74, 260] {
                 let lines = super::dashboard_routed_lanes(
                     &app, &palette, Rect::new(0, 0, width, 18), Some(&dashboard), None,
-                );
+                ).lines;
                 let lanes: Vec<String> = lines.iter()
                     .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
                     .filter(|line: &String| line.contains("Even0"))
@@ -4902,7 +4941,7 @@ mod tests {
                     Rect::new(0, 0, width, 14),
                     Some(&dashboard),
                     None,
-                );
+                ).lines;
                 let text: Vec<String> = lines.iter()
                     .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
                     .collect();
@@ -4951,7 +4990,7 @@ mod tests {
             Rect::new(0, 0, 28, 12),
             Some(&dashboard),
             None,
-        );
+        ).lines;
         let text: String = lines
             .iter()
             .flat_map(|line| &line.spans)
@@ -4962,16 +5001,63 @@ mod tests {
 
         let wide: Vec<String> = super::dashboard_routed_lanes(
             &app, &TUI_PALETTE, Rect::new(0, 0, 260, 14), Some(&dashboard), None,
-        )
+        ).lines
         .iter()
         .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
         .collect();
-        let web_center = dashboard_test_text_center_twice(&wide[1], "ChatGPT Web");
+        let remote_center = dashboard_test_text_center_twice(&wide[1], "ChatGPT");
         for (index, label) in ["abcdef1234567890A", "abcdef1234567890B"].into_iter().enumerate() {
             let id_center = dashboard_test_text_center_twice(&wide[2 + index], label);
-            assert!(id_center.abs_diff(web_center) <= 1, "{wide:?}");
+            assert!(id_center.abs_diff(remote_center) <= 1, "{wide:?}");
         }
         std::fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn dashboard_shortens_the_model_before_environment_without_moving_the_route() {
+        use super::instruction_model::Environment;
+        use super::workspace_router::DashboardRouting;
+        let root = std::env::temp_dir().join(format!("catdesk-route-model-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let name = "WorkspaceWithAReallyLongNameThatWouldOtherwiseFillTheAvailableRoom";
+        let app = AppState::new_for_test(3201, format!("/tmp/{name}"), root.join("config.toml"))
+            .unwrap();
+        let mut dashboard = DashboardRouting::for_test(&[&app.workspace_root]);
+        dashboard.workspaces[0].local = true;
+        dashboard.workspaces[0].sessions.push(dashboard_test_session("91d3a7"));
+
+        let render = |snapshot: &DashboardRouting, width| {
+            let topology = super::dashboard_routed_lanes(
+                &app,
+                &TUI_PALETTE,
+                Rect::new(0, 0, width, 24),
+                Some(snapshot),
+                None,
+            );
+            let rows: Vec<String> = topology.lines.iter().map(|line| line.to_string()).collect();
+            (topology.center_x, rows)
+        };
+        for (width, suffix) in [
+            (40, ""),
+            (50, " (Dot)"),
+            (54, " (Dot)"),
+            (55, " (Dot)"),
+            (64, " (GPT-6... · Dot)"),
+            (80, " (GPT-6.2 Astra · Dot)"),
+        ] {
+            dashboard.workspaces[0].sessions[0].instruction = None;
+            let (before_x, before) = render(&dashboard, width);
+            dashboard.workspaces[0].sessions[0].instruction =
+                Some(dashboard_test_instruction("GPT-6.2 Astra", Environment::Dot));
+            let (after_x, after) = render(&dashboard, width);
+            assert_eq!(before_x, after_x);
+            assert_eq!(before[1], after[1]);
+            assert_eq!(after[2], format!("{}{suffix}", before[2]), "{width} columns");
+            assert!(terminal_cell_width(&after[2]) <= usize::from(width), "{after:?}");
+            let (left, right) = dashboard_test_session_spans(&after[2]);
+            assert!(left > 0 && left == right, "{after:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4999,7 +5085,7 @@ mod tests {
         app.record_flow("latest", &["tools/call:run_command".into()], super::FlowDirection::Forward);
         app.log("INFO", "log stays visible".into());
 
-        for (width, height, logs_height) in [(44, 24, 3), (80, 24, 3), (266, 53, 22)] {
+        for (width, height, logs_height) in [(44, 24, 3), (80, 24, 3), (110, 34, 3), (266, 53, 22)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut log_view = None;
             terminal
@@ -5024,9 +5110,16 @@ mod tests {
             let logs_top = rows.iter().position(|row| row.contains(" Logs ")).unwrap();
             assert_eq!(log_view.unwrap().area.height, logs_height, "{screen}");
             let request_rows = &rows[router_bottom + 1..logs_top];
-            assert!(request_rows.iter().any(|row| row.contains("run_command")), "{screen}");
-            if width == 266 {
-                assert!(request_rows.iter().any(|row| row.contains("Req")), "{screen}");
+            let router_center = dashboard_test_text_center_twice(rows[router_bottom], "╰────────╯");
+            let action_row = request_rows.iter().find(|row| row.contains("run_command")).unwrap();
+            let action_center = dashboard_test_text_center_twice(action_row, "run_command");
+            assert!(action_center.abs_diff(router_center) <= 1, "{screen}");
+            if width >= 110 {
+                let usage_row = request_rows.iter().find(|row| row.contains("⟨Req")).unwrap();
+                let start = usage_row.find('↓').unwrap();
+                let end = usage_row.find('⟩').unwrap() + '⟩'.len_utf8();
+                let usage_center = dashboard_test_text_center_twice(usage_row, &usage_row[start..end]);
+                assert!(usage_center.abs_diff(router_center) <= 1, "{screen}");
             }
             assert!(screen.contains("SessionA") && screen.contains("SessionB"), "{screen}");
             assert!(screen.contains("log stays visible"), "{screen}");
@@ -7916,14 +8009,41 @@ fn dashboard_session_color(key: workspace_router::DashboardSessionKey) -> Color 
     }
 }
 
+struct DashboardTopology {
+    lines: Vec<Line<'static>>,
+    center_x: usize,
+}
+
+fn dashboard_instruction_suffix(
+    instruction: &workspace_router::DashboardInstruction,
+    width: usize,
+) -> Option<String> {
+    const SEPARATOR: &str = " · ";
+    let environment = instruction.environment.label();
+    let environment_width = terminal_cell_width(" ()") + terminal_cell_width(environment);
+    let model_room = width
+        .checked_sub(environment_width)?
+        .saturating_sub(terminal_cell_width(SEPARATOR));
+    let model = &instruction.model_name;
+    if model_room >= 8 || terminal_cell_width(model) <= model_room {
+        let model = trim_line(model, model_room);
+        Some(format!(" ({model}{SEPARATOR}{environment})"))
+    } else {
+        Some(format!(" ({environment})"))
+    }
+}
+
 fn dashboard_routed_lanes(
     app: &AppState,
     palette: &Palette,
     area: Rect,
     dashboard: Option<&workspace_router::DashboardRouting>,
     motion: Option<DashboardMotion>,
-) -> Vec<Line<'static>> {
+) -> DashboardTopology {
     const SESSION_COLUMN: usize = 8;
+    const CHATGPT_LABEL: &str = "ChatGPT";
+    const MIN_SUFFIX_WIDTH: usize = " (Work)".len();
+    const MAX_SUFFIX_WIDTH: usize = 26;
     const ROUTER_LABEL: &str = " Router ";
     const ROUTER_TOP: &str = "╭────────╮";
     const ROUTER_BOTTOM: &str = "╰────────╯";
@@ -7960,26 +8080,36 @@ fn dashboard_routed_lanes(
         .unwrap_or(0);
     let full_workspace = app.ui_language.text("Workspace", "工作區");
     let short_workspace = app.ui_language.text("WS", "工作區");
-    let full_web = "ChatGPT Web";
+    let reserved_id_width = terminal_cell_width(CHATGPT_LABEL).max(SESSION_COLUMN);
     let natural_full_name_width = natural_left.max(terminal_cell_width(full_workspace));
-    let (workspace_header, web, minimum_links) = if width
-        >= fixed
-            + natural_full_name_width.min(10)
-            + terminal_cell_width(full_web).max(SESSION_COLUMN)
-            + 14
+    // Keep room for the environment when switching to the longer route labels.
+    let (workspace_header, minimum_links, suffix_limit) = if width
+        >= fixed + natural_full_name_width.min(10) + reserved_id_width + 14 + MIN_SUFFIX_WIDTH
     {
-        (full_workspace, full_web, 14)
+        (full_workspace, 14, MAX_SUFFIX_WIDTH)
     } else {
-        (short_workspace, "Web", 6)
+        (short_workspace, 6, MIN_SUFFIX_WIDTH)
     };
-    // Reserve both header columns even before the first Session binds.
-    let reserved_id_width = terminal_cell_width(web).max(SESSION_COLUMN);
+    // Reserve these cells before the instruction succeeds so the route never shifts.
+    let workspace_header_width = terminal_cell_width(workspace_header);
+    let min_name_width = natural_left.min(10).max(workspace_header_width);
+    let suffix_space = width
+        .saturating_sub(fixed + min_name_width + reserved_id_width + minimum_links)
+        .min(suffix_limit);
+    let suffix_space = if suffix_space >= MIN_SUFFIX_WIDTH {
+        suffix_space
+    } else {
+        0
+    };
     let name_width = natural_left
-        .max(terminal_cell_width(workspace_header))
-        .min(width.saturating_sub(fixed + minimum_links + reserved_id_width));
+        .max(workspace_header_width)
+        .min(width.saturating_sub(fixed + minimum_links + reserved_id_width + suffix_space));
     let workspace_header = trim_line(workspace_header, name_width);
     // Use the same span on both sides. Any spare column stays at the margin.
-    let span = width.saturating_sub(fixed + name_width + reserved_id_width).min(40) / 2;
+    let span = width
+        .saturating_sub(fixed + name_width + reserved_id_width + suffix_space)
+        .min(40)
+        / 2;
     let rail_x = indent + name_width + workspace_gap;
     let router_x = rail_x + span;
     let id_x = router_x + router_width + span + session_gap;
@@ -8027,7 +8157,7 @@ fn dashboard_routed_lanes(
         .max()
         .unwrap_or(0)
         .max(reserved_id_width)
-        .min(id_room.max(terminal_cell_width(web)));
+        .min(id_room.max(terminal_cell_width(CHATGPT_LABEL)));
     let mut header = vec![pad(indent)];
     header.extend(centered(workspace_header, bright, name_width));
     header.extend([
@@ -8037,7 +8167,7 @@ fn dashboard_routed_lanes(
         dashboard_link_label("ngrok", "ng", app.router_tunnel_status, span, palette),
         pad(session_gap),
     ]);
-    header.extend(centered(web.to_owned(), bright, id_column_width));
+    header.extend(centered(CHATGPT_LABEL.to_owned(), bright, id_column_width));
     let title_row = lanes.len().saturating_sub(1) / 2;
     let mut lines = vec![Line::from(""), Line::from(header)];
 
@@ -8083,7 +8213,19 @@ fn dashboard_routed_lanes(
                 activity, route_cells, span, span, stroke, color, lit,
             ));
             row.push(pad(session_gap));
-            row.extend(centered(session.label.clone(), bright, id_column_width));
+            let label_width = terminal_cell_width(&session.label);
+            let before = (id_column_width - label_width) / 2;
+            row.push(pad(before));
+            row.push(Span::styled(session.label.clone(), bright));
+            // Center the Session ID itself, not the ID and its annotation.
+            let suffix_room = id_room.saturating_sub(before + label_width);
+            if let Some(suffix) = session
+                .instruction
+                .as_ref()
+                .and_then(|report| dashboard_instruction_suffix(report, suffix_room))
+            {
+                row.push(Span::styled(suffix, muted));
+            }
         } else {
             row.push(Span::styled("│", frame));
         }
@@ -8109,7 +8251,10 @@ fn dashboard_routed_lanes(
         }
         lines.push(Line::from(row));
     }
-    lines
+    DashboardTopology {
+        lines,
+        center_x: router_x + router_width / 2,
+    }
 }
 
 fn dashboard_topology_lines(
@@ -8117,7 +8262,7 @@ fn dashboard_topology_lines(
     palette: &Palette,
     area: Rect,
     progress: Option<DashboardMotion>,
-) -> Vec<Line<'static>> {
+) -> DashboardTopology {
     if app.workspace_worker {
         return dashboard_routed_lanes(app, palette, area, app.dashboard_routing.as_ref(), progress);
     }
@@ -8155,7 +8300,10 @@ fn dashboard_topology_lines(
         dashboard_link_label("MCP", "M", Some(app.server_running), span, palette),
         dashboard_link_label("ngrok", "ng", Some(app.ngrok_running), span, palette),
     ];
-    vec![Line::from(""), Line::from(header), Line::from(axes)]
+    DashboardTopology {
+        lines: vec![Line::from(""), Line::from(header), Line::from(axes)],
+        center_x: indent + local_width + gap + span,
+    }
 }
 
 fn draw_ui(
@@ -8398,14 +8546,15 @@ fn draw_ui(
     ]);
 
     let mut bottom_topology = None;
-    if show_dashboard {
+    let detail_center = if show_dashboard {
         let progress = app.flows.iter().find_map(|flow| flow_topology_progress(flow, now_millis));
         // One row below the graph belongs to the current tool name.
         let topology_area = Rect {
             height: status_content.height.saturating_sub(1),
             ..status_content
         };
-        let topology = dashboard_topology_lines(app, &palette, topology_area, progress);
+        let DashboardTopology { lines: topology, center_x } =
+            dashboard_topology_lines(app, &palette, topology_area, progress);
         if status_lines.len() + topology.len() < status_content_height
             && status_lines.iter().all(|line| line.width() <= status_width)
         {
@@ -8414,22 +8563,33 @@ fn draw_ui(
             // Keep the graph and the tool name together below wrapping metadata.
             bottom_topology = Some(topology);
         }
-    }
+        Some(center_x)
+    } else {
+        None
+    };
 
     let flow_room = match &bottom_topology {
         Some(topology) => status_content_height.saturating_sub(topology.len()).min(1),
         None => status_content_height.saturating_sub(status_lines.len()),
     };
-    if show_dashboard && flow_room > 0 {
+    if let Some(center_x) = detail_center.filter(|_| flow_room > 0) {
         let lines = bottom_topology.as_mut().unwrap_or(&mut status_lines);
         let call_line = |text: &str| {
-            let text = trim_line(text, FLOW_ROW_CELLS.min(status_width.saturating_sub(4)));
-            let offset = flow_call_offset(&text, flow_lane_left_label(ui_language));
-            let indent = (4 + offset.len()).min(status_width.saturating_sub(terminal_cell_width(&text)));
-            Line::from(vec![
-                Span::raw(" ".repeat(indent)),
-                Span::styled(text, flow_meta_style),
-            ])
+            let text = trim_line(text, FLOW_ROW_CELLS.min(status_width));
+            center_dashboard_detail(Line::styled(text, flow_meta_style), center_x, status_width)
+        };
+        let telemetry_line = |usage| {
+            center_dashboard_detail(
+                flow_telemetry_line(
+                    usage,
+                    app.request_count,
+                    app.last_tool_call_ms,
+                    now_millis,
+                    &palette,
+                ),
+                center_x,
+                status_width,
+            )
         };
         // Keep one tool name even when there's no room for its telemetry.
         let flow_gap = usize::from(flow_room > flow_block_lines);
@@ -8446,14 +8606,7 @@ fn draw_ui(
             };
             lines.push(call_line(call_text));
             if has_telemetry {
-                lines.push(flow_telemetry_line(
-                    None,
-                    app.request_count,
-                    app.last_tool_call_ms,
-                    now_millis,
-                    &palette,
-                    ui_language,
-                ));
+                lines.push(telemetry_line(None));
             }
         } else {
             for flow in app
@@ -8464,14 +8617,7 @@ fn draw_ui(
             {
                 lines.push(call_line(&latest_flow_action(flow)));
                 if has_telemetry {
-                    lines.push(flow_telemetry_line(
-                        flow.turn_usage.as_ref(),
-                        app.request_count,
-                        app.last_tool_call_ms,
-                        now_millis,
-                        &palette,
-                        ui_language,
-                    ));
+                    lines.push(telemetry_line(flow.turn_usage.as_ref()));
                 }
             }
         }

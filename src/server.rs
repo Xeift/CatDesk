@@ -12,7 +12,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::sync::{
@@ -24,13 +24,14 @@ use tokio::sync::{Mutex, mpsc::UnboundedSender};
 
 use crate::command_jobs::CommandJobManager;
 use crate::devtools::DevtoolsBridge;
+use crate::instruction_model::{self, Selection};
 use crate::mcp::{self, JsonRpcRequest, WIDGET_PAYLOAD_META_KEY};
 use crate::state::{
     AgentsPathMode, FlowBootstrapWidget, FlowDirection, ServerUiEvent, SharedState, ShowDetailMode,
     TokenStatsLayout, UsageTotals, parse_seed_hex, save_agents_path_mode, save_show_detail_mode,
     save_token_stats_layout,
 };
-use crate::workspace_router;
+use crate::workspace_router::{self, DashboardSessionKey};
 
 const STATELESS_FLOW_ID: &str = "stateless";
 
@@ -72,8 +73,56 @@ struct ServerState {
     devtools: Option<Arc<Mutex<DevtoolsBridge>>>,
     command_jobs: CommandJobManager,
     ui_events: UnboundedSender<ServerUiEvent>,
-    catdesk_instruction_called: Arc<AtomicBool>,
+    instruction_gate: Arc<InstructionGate>,
     workspace_action_secret: Arc<[u8; 32]>,
+}
+
+struct InstructionGate {
+    completed: AtomicBool,
+    pending_other: Mutex<HashSet<Option<DashboardSessionKey>>>,
+}
+
+impl InstructionGate {
+    fn new(completed: bool) -> Self {
+        Self {
+            completed: AtomicBool::new(completed),
+            pending_other: Mutex::new(HashSet::new()),
+        }
+    }
+
+    async fn model_message(
+        &self,
+        session: Option<DashboardSessionKey>,
+        selection: Selection<'_>,
+    ) -> Option<&'static str> {
+        match selection {
+            Selection::Others => {
+                self.pending_other.lock().await.insert(session);
+                Some(instruction_model::OTHER_MODEL_RETRY_MESSAGE)
+            }
+            Selection::Unlisted { .. } if !self.pending_other.lock().await.contains(&session) => {
+                Some(instruction_model::UNLISTED_MODEL_MESSAGE)
+            }
+            _ => None,
+        }
+    }
+
+    async fn complete(&self, session: Option<DashboardSessionKey>) {
+        self.pending_other.lock().await.remove(&session);
+        self.completed.store(true, Ordering::Release);
+    }
+}
+
+fn instruction_result_succeeded(result: &Value) -> bool {
+    result.get("isError").and_then(Value::as_bool) != Some(true)
+        && result
+            .pointer("/structuredContent/toolName")
+            .and_then(Value::as_str)
+            == Some("catdesk_instruction")
+        && result
+            .pointer("/structuredContent/success")
+            .and_then(Value::as_bool)
+            == Some(true)
 }
 
 const WORKSPACE_ACTION_CAPABILITY_TTL_SECS: u64 = 24 * 60 * 60;
@@ -165,7 +214,7 @@ pub fn router(
         devtools,
         command_jobs,
         ui_events,
-        catdesk_instruction_called: Arc::new(AtomicBool::new(false)),
+        instruction_gate: Arc::new(InstructionGate::new(false)),
         workspace_action_secret: new_workspace_action_secret(),
     };
     let secret_prefix = mcp_path
@@ -1682,7 +1731,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: events,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(false)),
+            instruction_gate: Arc::new(InstructionGate::new(false)),
             workspace_action_secret: new_workspace_action_secret(),
         };
         let Json(body) = health(State(state)).await;
@@ -1920,7 +1969,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -1957,7 +2006,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2008,7 +2057,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2068,7 +2117,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2142,7 +2191,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2285,7 +2334,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2462,7 +2511,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(false)),
+            instruction_gate: Arc::new(InstructionGate::new(false)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2563,7 +2612,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -2935,7 +2984,7 @@ mod tests {
             devtools: None,
             command_jobs: command_jobs.clone(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
         let command = if cfg!(windows) {
@@ -3048,13 +3097,13 @@ mod tests {
         .expect("create app state");
         let app_state = Arc::new(Mutex::new(app));
         let (ui_tx, _ui_rx) = unbounded_channel();
-        let instruction_called = Arc::new(AtomicBool::new(false));
+        let instruction_gate = Arc::new(InstructionGate::new(false));
         let server_state = ServerState {
             app: app_state,
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: instruction_called.clone(),
+            instruction_gate: instruction_gate.clone(),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -3092,11 +3141,14 @@ mod tests {
                 .and_then(Value::as_str),
             Some("CATDESK_INSTRUCTION_REQUIRED")
         );
-        assert!(!instruction_called.load(Ordering::Acquire));
+        assert!(!instruction_gate.completed.load(Ordering::Acquire));
 
         let instruction_response = post_mcp(
             State(server_state.clone()),
-            tool_call_body("catdesk_instruction", json!({})),
+            tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            ),
         )
         .await;
         assert_eq!(instruction_response.status(), StatusCode::OK);
@@ -3112,7 +3164,7 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        assert!(instruction_called.load(Ordering::Acquire));
+        assert!(instruction_gate.completed.load(Ordering::Acquire));
 
         let allowed_response = post_mcp(
             State(server_state),
@@ -3158,13 +3210,13 @@ mod tests {
         .expect("create app state");
         let app_state = Arc::new(Mutex::new(app));
         let (ui_tx, _ui_rx) = unbounded_channel();
-        let instruction_called = Arc::new(AtomicBool::new(false));
+        let instruction_gate = Arc::new(InstructionGate::new(false));
         let server_state = ServerState {
             app: app_state.clone(),
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: instruction_called.clone(),
+            instruction_gate: instruction_gate.clone(),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -3229,7 +3281,10 @@ mod tests {
 
         let instruction = post_mcp_json_with_show_detail_mode(
             &server_state,
-            tool_call_body("catdesk_instruction", json!({})),
+            tool_call_body(
+                "catdesk_instruction",
+                json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+            ),
             ShowDetailMode::Disable,
         )
         .await;
@@ -3248,7 +3303,7 @@ mod tests {
                 .and_then(|meta| meta.get(WIDGET_PAYLOAD_META_KEY))
                 .is_none()
         );
-        assert!(instruction_called.load(Ordering::Acquire));
+        assert!(instruction_gate.completed.load(Ordering::Acquire));
 
         let allowed = post_mcp_json_with_show_detail_mode(
             &server_state,
@@ -3341,7 +3396,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
@@ -3465,7 +3520,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
         let request = json!({
@@ -3474,7 +3529,7 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "name": "catdesk_instruction",
-                "arguments": {},
+                "arguments": {"model_id": "gpt-6.2", "variant": "astra", "environment": "work"},
                 "_meta": {
                     "openai/session": "session-worker-test",
                     "io.modelcontextprotocol/protocolVersion": mcp::MODERN_MCP_PROTOCOL_VERSION,
@@ -3593,6 +3648,209 @@ mod tests {
         let _ = std::fs::remove_dir_all(worker_workspace);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_router_records_details_only_after_the_session_instruction_succeeds() {
+        let _routing_guard = WORKSPACE_ROUTING_TEST_MUTEX.lock().await;
+        let root = unique_temp_path("catdesk-routed-models");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("test.txt"), "ready").unwrap();
+        let workspace_root = workspace.to_string_lossy().into_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut worker = AppState::new_for_test(
+            port,
+            workspace_root.clone(),
+            root.join("worker-config.toml"),
+        )
+        .unwrap();
+        worker.workspace_worker = true;
+        worker.mcp_slug = "test".into();
+        worker.show_detail_mode = ShowDetailMode::Disable;
+        let mcp_path = worker.mcp_path();
+        let (worker_tx, _worker_rx) = unbounded_channel();
+        let worker_server = router(
+            Arc::new(Mutex::new(worker)),
+            None,
+            CommandJobManager::new(),
+            mcp_path,
+            worker_tx,
+        );
+        let worker_task =
+            tokio::spawn(async move { axum::serve(listener, worker_server).await.unwrap() });
+        workspace_router::register_workspace(&workspace_root, port).unwrap();
+        let client = workspace_router::register_router_client(&workspace_root).unwrap();
+
+        let mut app = AppState::new_for_test(
+            workspace_router::ROUTER_PORT,
+            workspace_root.clone(),
+            root.join("router-config.toml"),
+        )
+        .unwrap();
+        app.workspace_router = true;
+        app.mcp_slug = "test".into();
+        let (tx, _rx) = unbounded_channel();
+        let state = ServerState {
+            app: Arc::new(Mutex::new(app)),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: tx,
+            instruction_gate: Arc::new(InstructionGate::new(false)),
+            workspace_action_secret: new_workspace_action_secret(),
+        };
+
+        let call = async |session: &str, name: &str, arguments: Value| {
+            let mut body: Value = serde_json::from_slice(&tool_call_body(name, arguments)).unwrap();
+            body["params"]["_meta"]["openai/session"] = json!(session);
+            post_mcp_json_with_show_detail_mode(
+                &state,
+                Bytes::from(body.to_string()),
+                ShowDetailMode::Disable,
+            )
+            .await
+        };
+        let instruction = "catdesk_instruction";
+        let success =
+            |response: &Value| response["result"]["structuredContent"]["success"].as_bool();
+        let assert_model_error = |response: &Value, message: &str| {
+            assert_eq!(success(response), Some(false), "{response}");
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(response["result"]["content"][0]["text"], message);
+            assert!(
+                response
+                    .pointer("/result/structuredContent/instructionText")
+                    .is_none()
+            );
+        };
+        let dashboard = || {
+            let snapshot = workspace_router::touch_router_client(&workspace_root).unwrap();
+            snapshot
+                .sessions()
+                .map(|session| {
+                    let details = session
+                        .instruction
+                        .as_ref()
+                        .map(|report| (report.model_name.clone(), report.environment.label()));
+                    (session.key, details)
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let a = workspace_router::dashboard_session_key("model-session-a");
+        let b = workspace_router::dashboard_session_key("model-session-b");
+        let c = workspace_router::dashboard_session_key("model-session-c");
+        let retry =
+            json!({"model_id": "vendor/model-test", "variant": "unknown", "environment": "work"});
+
+        let missing = call("model-session-a", instruction, json!({})).await;
+        assert_eq!(success(&missing), Some(false));
+        assert!(dashboard().is_empty());
+
+        for (arguments, message) in [
+            (
+                json!({"model_id": "gpt-6", "variant": "unknown"}),
+                "catdesk_instruction requires environment.",
+            ),
+            (
+                json!({"model_id": "gpt-6", "variant": "unknown", "environment": "api"}),
+                "environment must be chat, work, or dot.",
+            ),
+        ] {
+            let rejected = call("model-session-a", instruction, arguments).await;
+            assert_model_error(&rejected, message);
+            assert!(dashboard().is_empty());
+        }
+
+        for (model_id, variant, environment, expected_name, expected_environment) in [
+            ("gpt-6", "unknown", "chat", "GPT-6 Sol", "Chat"),
+            ("gpt-6", "unknown", "work", "GPT-6", "Work"),
+            ("gpt-6.2", "unknown", "dot", "GPT-6.2", "Dot"),
+            ("gpt-6.2", "unknown", "chat", "GPT-6.2 Sol", "Chat"),
+            ("gpt-6.2", "astra", "chat", "GPT-6.2 Astra", "Chat"),
+            ("gpt-6.2", "astra", "dot", "GPT-6.2 Astra", "Dot"),
+        ] {
+            let response = call(
+                "model-session-a",
+                instruction,
+                json!({"model_id": model_id, "variant": variant, "environment": environment}),
+            )
+            .await;
+            assert_eq!(success(&response), Some(true), "{response}");
+            assert_eq!(
+                dashboard()[&a],
+                Some((expected_name.to_owned(), expected_environment))
+            );
+        }
+
+        assert_model_error(
+            &call(
+                "model-session-b",
+                instruction,
+                json!({"model_id": "others", "variant": "unknown", "environment": "work"}),
+            )
+            .await,
+            concat!(
+                "Call catdesk_instruction again with the exact unlisted ID in model_id, ",
+                "variant set to \"unknown\", and the same environment."
+            ),
+        );
+        assert_eq!(dashboard()[&b], None);
+        let blocked = call("model-session-b", "read", json!({"paths": ["test.txt"]})).await;
+        assert_eq!(
+            blocked["result"]["structuredContent"]["errorCode"],
+            "CATDESK_INSTRUCTION_REQUIRED"
+        );
+        // Session C cannot use B's retry, even when C submits the same ID twice.
+        for _ in 0..2 {
+            let premature = call("model-session-c", instruction, retry.clone()).await;
+            assert_model_error(&premature, instruction_model::UNLISTED_MODEL_MESSAGE);
+        }
+        assert_eq!(dashboard()[&c], None);
+
+        let custom = call("model-session-b", instruction, retry.clone()).await;
+        assert_eq!(success(&custom), Some(true), "{custom}");
+        let read = call("model-session-b", "read", json!({"paths": ["test.txt"]})).await;
+        assert_eq!(
+            read["result"]["structuredContent"]["files"][0]["text"],
+            "ready"
+        );
+        assert_model_error(
+            &call(
+                "model-session-c",
+                instruction,
+                json!({"model_id": "others", "variant": "unknown", "environment": "work"}),
+            )
+            .await,
+            instruction_model::OTHER_MODEL_RETRY_MESSAGE,
+        );
+        let unknown = call(
+            "model-session-c",
+            instruction,
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "dot"}),
+        )
+        .await;
+        assert_eq!(success(&unknown), Some(true), "{unknown}");
+        let cleared = call("model-session-c", instruction, retry).await;
+        assert_model_error(&cleared, instruction_model::UNLISTED_MODEL_MESSAGE);
+
+        let updated = call(
+            "model-session-a",
+            instruction,
+            json!({"model_id": "gpt-6.1", "variant": "sol", "environment": "dot"}),
+        )
+        .await;
+        assert_eq!(success(&updated), Some(true), "{updated}");
+        let sessions = dashboard();
+        assert_eq!(sessions[&a], Some(("GPT-6.1 Sol".into(), "Dot")));
+        assert_eq!(sessions[&b], Some(("vendor/model-test".into(), "Work")));
+        assert_eq!(sessions[&c], Some(("Unknown".into(), "Dot")));
+
+        drop(client);
+        workspace_router::unregister_workspace(&workspace_root, port).unwrap();
+        worker_task.abort();
+        let _ = worker_task.await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn workspace_router_rejects_tool_calls_without_openai_session() {
         let config_root = unique_temp_path("catdesk-router-session-required");
@@ -3610,7 +3868,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
         let request = json!({
@@ -3620,9 +3878,10 @@ mod tests {
             "params": {"name": "run_command", "arguments": {"command": "pwd"}}
         });
         let body = Bytes::from(request.to_string());
-        let response = route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new())
-            .await
-            .expect("router should reject sessionless call");
+        let response =
+            route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None)
+                .await
+                .expect("router should reject sessionless call");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
@@ -3699,29 +3958,33 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
         let body = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{}}});
         let bytes = Bytes::from(body.to_string());
-        let response = route_workspace_tool_call(&state, &body, &bytes, &HeaderMap::new())
+        let response = route_workspace_tool_call(&state, &body, &bytes, &HeaderMap::new(), None)
             .await
             .expect("sessionless tools/list should be routed");
         assert_eq!(response.status(), StatusCode::OK);
         let contents = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&contents).unwrap();
-        let names: Vec<_> = json
-            .pointer("/result/tools")
-            .unwrap()
-            .as_array()
-            .unwrap()
+        let tools = json.pointer("/result/tools").unwrap().as_array().unwrap();
+        let names: Vec<_> = tools
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
         assert!(names.contains(&"run_command"));
         assert!(names.contains(&"navigate_page"));
-        assert!(names.contains(&"catdesk_instruction"));
         assert!(!names.contains(&"browser_worker_tool"));
+        let instruction = tools
+            .iter()
+            .find(|tool| tool["name"] == "catdesk_instruction")
+            .expect("router catalog includes catdesk_instruction");
+        assert_eq!(
+            instruction["inputSchema"],
+            instruction_model::input_schema()
+        );
 
         // tools/list with a session must return the same connector-wide tools
         // without eagerly assigning the session to either workspace.
@@ -3735,6 +3998,7 @@ mod tests {
             &with_session,
             &with_session_bytes,
             &HeaderMap::new(),
+            None,
         )
         .await
         .expect("tools/list with session should use global catalog");
@@ -3823,7 +4087,7 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
         let request = json!({
@@ -3835,9 +4099,10 @@ mod tests {
             }
         });
         let body = Bytes::from(request.to_string());
-        let response = route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new())
-            .await
-            .expect("tools/list should be forwarded");
+        let response =
+            route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None)
+                .await
+                .expect("tools/list should be forwarded");
         assert_eq!(response.status(), StatusCode::OK);
         let response_body = to_bytes(response.into_body(), usize::MAX)
             .await
@@ -3902,15 +4167,23 @@ mod tests {
             devtools: None,
             command_jobs: CommandJobManager::new(),
             ui_events: ui_tx,
-            catdesk_instruction_called: Arc::new(AtomicBool::new(true)),
+            instruction_gate: Arc::new(InstructionGate::new(true)),
             workspace_action_secret: new_workspace_action_secret(),
         };
 
         let bound =
             workspace_router::resolve_session("session-action-test").expect("bind action session");
         assert_eq!(bound.registration.port, worker_port);
-        workspace_router::mark_instruction_completed("session-action-test", &bound.binding_id)
-            .expect("complete action session instruction");
+        workspace_router::mark_instruction_completed(
+            "session-action-test",
+            &bound.binding_id,
+            instruction_model::InstructionReport::new(
+                "unknown",
+                "unknown",
+                instruction_model::Environment::Chat,
+            ),
+        )
+        .expect("complete action session instruction");
         let capability = sign_workspace_action_capability(
             server_state.workspace_action_secret.as_ref(),
             "session-action-test",
@@ -3959,8 +4232,16 @@ mod tests {
             workspace_router::resolve_session("session-action-test").expect("rebind session");
         assert_ne!(bound.binding_id, rebound.binding_id);
         assert!(!rebound.instruction_completed);
-        workspace_router::mark_instruction_completed("session-action-test", &rebound.binding_id)
-            .expect("complete rebound instruction");
+        workspace_router::mark_instruction_completed(
+            "session-action-test",
+            &rebound.binding_id,
+            instruction_model::InstructionReport::new(
+                "unknown",
+                "unknown",
+                instruction_model::Environment::Chat,
+            ),
+        )
+        .expect("complete rebound instruction");
         let stale = proxy_workspace_action(
             State(server_state.clone()),
             Path((worker_port, "agents/path-state".to_string())),
@@ -4000,6 +4281,7 @@ async fn route_workspace_tool_call(
     body: &Value,
     body_bytes: &Bytes,
     headers: &HeaderMap,
+    selection: Option<Selection<'_>>,
 ) -> Option<Response<Body>> {
     let method = body.get("method").and_then(Value::as_str)?;
     if method != "tools/call" && method != "tools/list" {
@@ -4184,28 +4466,24 @@ async fn route_workspace_tool_call(
     };
 
     if let Ok(mut forwarded_json) = serde_json::from_slice::<Value>(&bytes) {
-        let instruction_succeeded = is_instruction
-            && status.is_success()
-            && forwarded_json.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-            && forwarded_json.get("id") == body.get("id")
-            && forwarded_json.get("error").is_none()
-            && forwarded_json
-                .pointer("/result/isError")
-                .and_then(Value::as_bool)
-                != Some(true)
-            && forwarded_json
-                .pointer("/result/structuredContent/toolName")
-                .and_then(Value::as_str)
-                == Some("catdesk_instruction")
-            && forwarded_json
-                .pointer("/result/structuredContent/success")
-                .and_then(Value::as_bool)
-                == Some(true);
-        if instruction_succeeded {
+        let report = selection
+            .filter(|_| {
+                is_instruction
+                    && status.is_success()
+                    && forwarded_json.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                    && forwarded_json.get("id") == body.get("id")
+                    && forwarded_json.get("error").is_none()
+                    && forwarded_json
+                        .get("result")
+                        .is_some_and(instruction_result_succeeded)
+            })
+            .and_then(Selection::report);
+        let instruction_succeeded = report.is_some();
+        if let Some(report) = report {
             let session_id = session_id.to_owned();
             let binding_id = binding.binding_id.clone();
             let update = tokio::task::spawn_blocking(move || {
-                workspace_router::mark_instruction_completed(&session_id, &binding_id)
+                workspace_router::mark_instruction_completed(&session_id, &binding_id, report)
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -4352,8 +4630,8 @@ async fn post_mcp_inner(
 
     let request_summary = summarize_request(&body);
     let request_flow_event = request_flow_label(&body);
-    let dashboard_session =
-        workspace_router::session_id_from_request(&body).map(workspace_router::dashboard_session_key);
+    let dashboard_session = workspace_router::session_id_from_request(&body)
+        .map(workspace_router::dashboard_session_key);
 
     let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
         flow_id: STATELESS_FLOW_ID.to_string(),
@@ -4422,7 +4700,15 @@ async fn post_mcp_inner(
         return response;
     }
 
-    if let Some(response) = route_workspace_tool_call(&s, &body, &body_bytes, headers).await {
+    let selection = (req.method == "tools/call"
+        && req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
+    .then(|| instruction_model::parse(req.params.get("arguments")))
+    .transpose();
+
+    if let Ok(selection) = selection
+        && let Some(response) =
+            route_workspace_tool_call(&s, &body, &body_bytes, headers, selection).await
+    {
         let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
             flow_id: STATELESS_FLOW_ID.to_string(),
             dashboard_session,
@@ -4433,34 +4719,48 @@ async fn post_mcp_inner(
     }
 
     let show_detail_mode = show_detail_mode.unwrap_or(app_show_detail_mode);
-    let response = mcp::handle_request_with_show_detail_mode(
-        &req,
-        &workspace_root,
-        mascot_seed,
-        ngrok_url.as_deref(),
-        mode,
-        tool_mode,
-        set_catdesk_as_co_author,
-        handoff_enabled,
-        sandbox_enabled,
-        s.catdesk_instruction_called.load(Ordering::Acquire),
-        &s.command_jobs,
-        &s.devtools,
-        show_detail_mode,
-    )
-    .await;
+    let model_message = match selection {
+        Err(message) => Some(message),
+        Ok(Some(choice)) => {
+            s.instruction_gate
+                .model_message(dashboard_session, choice)
+                .await
+        }
+        Ok(None) => None,
+    };
+    let response = if let Some(message) = model_message {
+        Some(mcp::catdesk_instruction_model_error(&req, message))
+    } else {
+        mcp::handle_request_with_show_detail_mode(
+            &req,
+            &workspace_root,
+            mascot_seed,
+            ngrok_url.as_deref(),
+            mode,
+            tool_mode,
+            set_catdesk_as_co_author,
+            handoff_enabled,
+            sandbox_enabled,
+            s.instruction_gate.completed.load(Ordering::Acquire),
+            &s.command_jobs,
+            &s.devtools,
+            show_detail_mode,
+        )
+        .await
+    };
 
     let mut response_json: Option<Value> = None;
     if let Some(resp) = response {
         let mut resp = resp;
         if req.method == "tools/call" {
-            if req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction")
+            if matches!(selection, Ok(Some(choice)) if choice != Selection::Others)
                 && resp.error.is_none()
-                && resp.result.as_ref().is_some_and(|result| {
-                    result.get("isError").and_then(Value::as_bool) != Some(true)
-                })
+                && resp
+                    .result
+                    .as_ref()
+                    .is_some_and(instruction_result_succeeded)
             {
-                s.catdesk_instruction_called.store(true, Ordering::Release);
+                s.instruction_gate.complete(dashboard_session).await;
             }
             let turn_token_usage = turn_token_usage_for_response(&req, resp.result.as_ref());
             let usage_totals = {

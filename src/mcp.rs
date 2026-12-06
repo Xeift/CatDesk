@@ -761,10 +761,7 @@ fn catdesk_instruction_tool_descriptor() -> Value {
         "name": "catdesk_instruction",
         "title": "Get usage instructions",
         "description": "Read CatDesk operating guidance and the tools available in the selected workspace. Each routed ChatGPT session must call this tool successfully after binding to a workspace before using other CatDesk tools. Outside shared routing, call it successfully once after CatDesk starts.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {}
-        },
+        "inputSchema": crate::instruction_model::input_schema(),
         "annotations": { "readOnlyHint": true, "openWorldHint": false, "destructiveHint": false }
     })
 }
@@ -2121,6 +2118,13 @@ fn tool_error_response_with_structured(
 
 fn tool_error_response(req: &JsonRpcRequest, text: String) -> JsonRpcResponse {
     tool_response(req, text, None, true)
+}
+
+pub(crate) fn catdesk_instruction_model_error(
+    req: &JsonRpcRequest,
+    message: &str,
+) -> JsonRpcResponse {
+    tool_error_response(req, message.into())
 }
 
 fn catdesk_instruction_required_widget_payload(req: &JsonRpcRequest) -> Value {
@@ -5038,6 +5042,10 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| description.contains("must call this tool successfully"))
         );
+        assert_eq!(
+            instruction["inputSchema"],
+            crate::instruction_model::input_schema()
+        );
     }
 
     #[tokio::test]
@@ -5205,7 +5213,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
-        let req = tool_call_request("catdesk_instruction", json!({}));
+        let req = tool_call_request(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
 
         let response = handle_tools_call(
             &req,
@@ -6445,7 +6456,10 @@ mod tests {
             std::env::temp_dir().join(format!("catdesk-mcp-instruction-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
 
-        let req = tool_call_request("catdesk_instruction", json!({}));
+        let req = tool_call_request(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
         let response = handle_tools_call(
             &req,
@@ -6497,7 +6511,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&workspace_root).expect("create workspace");
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
-        let req = tool_call_request("catdesk_instruction", json!({}));
+        let req = tool_call_request(
+            "catdesk_instruction",
+            json!({"model_id": "unknown", "variant": "unknown", "environment": "chat"}),
+        );
 
         let response = handle_catdesk_instruction_with_show_detail_mode(
             &req,

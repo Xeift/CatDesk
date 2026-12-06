@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+use crate::instruction_model::{Environment, InstructionReport};
 use crate::state::user_home_dir;
 
 pub const ROUTER_PORT: u16 = 3200;
@@ -51,6 +52,12 @@ pub(crate) fn dashboard_session_key(id: &str) -> DashboardSessionKey {
 pub(crate) struct DashboardSession {
     pub(crate) key: DashboardSessionKey,
     pub(crate) label: String,
+    pub(crate) instruction: Option<DashboardInstruction>,
+}
+
+pub(crate) struct DashboardInstruction {
+    pub(crate) model_name: String,
+    pub(crate) environment: Environment,
 }
 
 pub(crate) struct DashboardWorkspace {
@@ -127,7 +134,8 @@ struct PendingSession {
 struct SessionBinding {
     workspace: String,
     id: String,
-    instruction_completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<InstructionReport>,
 }
 
 impl SessionBinding {
@@ -135,7 +143,7 @@ impl SessionBinding {
         Self {
             workspace: workspace.to_owned(),
             id: Uuid::new_v4().to_string(),
-            instruction_completed: false,
+            instruction: None,
         }
     }
 
@@ -143,7 +151,7 @@ impl SessionBinding {
         ResolvedSession {
             registration,
             binding_id: self.id.clone(),
-            instruction_completed: self.instruction_completed,
+            instruction_completed: self.instruction.is_some(),
         }
     }
 }
@@ -610,14 +618,22 @@ fn dashboard_routing(registry: &WorkspaceRegistry, workspace: &str) -> Dashboard
         .iter()
         .filter_map(|(id, binding)| {
             let index = *indices.get(binding.workspace.as_str())?;
-            Some((id.as_str(), index))
+            let instruction = binding
+                .instruction
+                .as_ref()
+                .map(|report| DashboardInstruction {
+                    model_name: report.model_name(),
+                    environment: report.environment,
+                });
+            Some((id.as_str(), index, instruction))
         })
         .collect();
-    let labels = dashboard_session_labels(bound.iter().map(|(id, _)| *id));
-    for ((id, index), label) in bound.into_iter().zip(labels) {
+    let labels = dashboard_session_labels(bound.iter().map(|(id, _, _)| *id));
+    for ((id, index, instruction), label) in bound.into_iter().zip(labels) {
         dashboard.workspaces[index].sessions.push(DashboardSession {
             key: dashboard_session_key(id),
             label,
+            instruction,
         });
     }
     dashboard.workspaces.sort_by_key(|worker| !worker.local);
@@ -938,15 +954,20 @@ pub fn bound_session(session_id: &str) -> Result<Option<ResolvedSession>, String
     Ok(session)
 }
 
-pub fn mark_instruction_completed(session_id: &str, binding_id: &str) -> Result<(), String> {
+pub fn mark_instruction_completed(
+    session_id: &str,
+    binding_id: &str,
+    report: InstructionReport,
+) -> Result<(), String> {
     let path = registry_path().map_err(|error| error.to_string())?;
-    mark_instruction_completed_at(&path, session_id, binding_id)
+    mark_instruction_completed_at(&path, session_id, binding_id, report)
 }
 
 fn mark_instruction_completed_at(
     path: &Path,
     session_id: &str,
     binding_id: &str,
+    report: InstructionReport,
 ) -> Result<(), String> {
     let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
     let mut registry = load_registry(path).map_err(|error| error.to_string())?;
@@ -958,8 +979,8 @@ fn mark_instruction_completed_at(
         .ok_or_else(|| {
             "The CatDesk workspace binding changed. Call catdesk_instruction again.".to_string()
         })?;
-    if !binding.instruction_completed {
-        binding.instruction_completed = true;
+    if binding.instruction.as_ref() != Some(&report) {
+        binding.instruction = Some(report);
         save_registry(path, &registry).map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1111,10 +1132,23 @@ mod tests {
         assert!(!first.instruction_completed);
         assert!(!second.instruction_completed);
 
-        mark_instruction_completed_at(&path, "session-a", &first.binding_id)
-            .expect("complete instruction for first session");
+        mark_instruction_completed_at(
+            &path,
+            "session-a",
+            &first.binding_id,
+            InstructionReport::new("gpt-6.2", "astra", Environment::Dot),
+        )
+        .expect("complete instruction for first session");
         let registry = load_registry(&path).unwrap();
         assert_eq!(registry.session_bindings.len(), 2);
+        assert_eq!(
+            registry.session_bindings["session-a"]
+                .instruction
+                .as_ref()
+                .unwrap()
+                .environment,
+            Environment::Dot
+        );
         assert!(
             registry
                 .bound_session("session-a")
@@ -1146,14 +1180,27 @@ mod tests {
         };
         save_test_registry(&path, &registry);
         let original = resolve_session_at(&path, "session-a").expect("original binding");
-        mark_instruction_completed_at(&path, "session-a", &original.binding_id)
-            .expect("complete original instruction");
+        mark_instruction_completed_at(
+            &path,
+            "session-a",
+            &original.binding_id,
+            InstructionReport::new("unknown", "unknown", Environment::Chat),
+        )
+        .expect("complete original instruction");
 
         save_test_registry(&path, &registry);
         let replacement = resolve_session_at(&path, "session-a").expect("replacement binding");
         assert_ne!(replacement.binding_id, original.binding_id);
         assert_eq!(replacement.registration, original.registration);
-        assert!(mark_instruction_completed_at(&path, "session-a", &original.binding_id).is_err());
+        assert!(
+            mark_instruction_completed_at(
+                &path,
+                "session-a",
+                &original.binding_id,
+                InstructionReport::new("unknown", "unknown", Environment::Chat),
+            )
+            .is_err()
+        );
         registry = load_registry(&path).unwrap();
         assert!(
             !registry
