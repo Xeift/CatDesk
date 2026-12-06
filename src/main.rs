@@ -3988,13 +3988,13 @@ mod tests {
 
         let text = terminal_buffer_text(&terminal).replace(' ', "");
         assert!(!text.contains("讓ChatGPTWeb變成程式代理"));
+        assert!(!text.contains("遠端已連線"));
         for expected in [
             "狀態",
             "模式",
             "工具模式",
             "伺服器",
             "工作區",
-            "遠端已連線",
             "本次工作階段",
             "累計",
             "本機瀏覽器",
@@ -4339,6 +4339,7 @@ mod tests {
         for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
             app.ui_language = language;
             let peers_label = language.text("Other workers", "其他工作區");
+            let remote_label = language.text("Remote connected", "遠端已連線");
             for (width, height) in [(80, 24), (44, 24), (266, 53)] {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 app.workspace_worker = true;
@@ -4354,6 +4355,7 @@ mod tests {
                 assert!(!screen.contains(&url));
                 let (top, router_x) = assert_idle_ports(&terminal, &screen);
                 assert!(!screen.contains(peers_label), "{screen}");
+                assert!(!screen.contains(remote_label), "{screen}");
                 assert!(!screen.contains(['✅', '❌']), "{screen}");
                 if width >= 80 {
                     assert_eq!(health_colors(&terminal, &screen), [palette.success_fg; 2]);
@@ -4376,6 +4378,7 @@ mod tests {
                     .push(dashboard_test_session("Hn4Q8rA"));
                 app.remote_connected = true;
                 let connected = render(&mut terminal, &app, false);
+                assert!(!connected.contains(remote_label), "{connected}");
                 let connected_rows: Vec<_> = connected.lines().collect();
                 let status_width = if width >= 120 {
                     width - super::TUI_MASCOT_BLOCK_WIDTH
@@ -8369,27 +8372,6 @@ fn draw_ui(
         ),
     ]));
     status_lines.extend([
-        {
-            let mut spans = vec![status_label(
-                ui_language.text("Remote connected", "遠端已連線"),
-            )];
-            if app.remote_connected {
-                spans.push(Span::styled(
-                    "V",
-                    Style::default()
-                        .fg(palette.success_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    "X",
-                    Style::default()
-                        .fg(palette.danger_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            Line::from(spans)
-        },
         usage_line(
             &session_usage_frame,
             status_label(ui_language.text("Session", "本次工作階段")),
