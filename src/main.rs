@@ -3997,9 +3997,7 @@ mod tests {
             "工作區",
             "本次工作階段",
             "累計",
-            "本機瀏覽器",
-            "遠端除錯支援",
-            "選取的瀏覽器",
+            "瀏覽器○--",
             "等待連線",
             "你的電腦",
             "Req",
@@ -4246,6 +4244,93 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn dashboard_combines_browser_detection_selection_and_bridge_status_on_one_row() {
+        use super::browser::DetectedBrowser;
+        use super::{Mode, Modifier};
+
+        let workspace = std::env::temp_dir().join(format!("catdesk-browsers-row-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app =
+            AppState::new_for_test(3201, "/tmp/Project".into(), workspace.join("config.toml")).unwrap();
+        app.ui_language = UiLanguage::English;
+        let browser = |name: &str, supported: bool, target: Option<&str>| DetectedBrowser {
+            name: name.into(),
+            binary: name.to_ascii_lowercase(),
+            path: format!("/usr/bin/{}", name.to_ascii_lowercase()),
+            remote_debugging: supported,
+            remote_debug_hint: String::new(),
+            mcp_supported: supported,
+            support_note: String::new(),
+            remote_debug_active: target.is_some(),
+            remote_debug_target: target.map(str::to_owned),
+            remote_debug_pid: None,
+        };
+        let selected = browser("Brave", true, Some("127.0.0.1:9223"));
+        app.selected_browser = Some(selected.clone());
+        app.detected_browsers = vec![
+            browser("Chrome", true, Some("127.0.0.1:9222")),
+            browser("Firefox", false, None),
+            selected,
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(110, 34)).unwrap();
+        for theme in super::theme::all() {
+            app.theme = theme.id.to_owned();
+            let palette = theme.palette;
+            for (mode, running, dot, status_color) in [
+                (Mode::Both, true, "●", super::Color::Rgb(115, 165, 135)),
+                (Mode::Computer, false, "○", palette.muted_fg),
+                (Mode::Browser, false, "○", super::Color::Rgb(188, 141, 94)),
+            ] {
+                app.mode = mode;
+                app.devtools_running = running;
+                terminal
+                    .draw(|frame| {
+                        draw_ui(
+                            frame,
+                            &app,
+                            0,
+                            true,
+                            &mut None,
+                            None,
+                            None,
+                            false,
+                            &HashMap::new(),
+                            &mut UsageAnimationState::default(),
+                        )
+                    })
+                    .unwrap();
+                let screen = terminal_buffer_text(&terminal);
+                let (y, row) = screen.lines().enumerate().find(|(_, row)| row.contains("Browsers")).unwrap();
+                assert!(row.contains(&format!("{dot} Brave (127.0.0.1:9223)  Chrome  Firefox")), "{row}");
+                for obsolete in [
+                    "DevTools", "Local browsers", "Remote dbg support", "Remote dbg active",
+                    "Selected browser", "Selected target", "127.0.0.1:9222",
+                ] {
+                    assert!(!screen.contains(obsolete), "{screen}");
+                }
+                for (label, color, dim) in [
+                    (dot, status_color, false),
+                    ("Brave", palette.primary_fg, false),
+                    ("Chrome", palette.muted_fg, false),
+                    ("Firefox", palette.muted_fg, true),
+                ] {
+                    let x = terminal_cell_width(&row[..row.find(label).unwrap()]);
+                    let cell = &terminal.backend().buffer()[(x as u16, y as u16)];
+                    assert_eq!(cell.fg, color, "{row}");
+                    assert_eq!(cell.modifier.contains(Modifier::DIM), dim, "{row}");
+                }
+            }
+        }
+
+        let palette = app.current_theme().palette;
+        let compact = super::status_browsers_line(&app, &palette, 38, super::Style::default());
+        let text: String = compact.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert!(compact.width() <= 38, "{text}");
+        assert!(text.contains("○ Brave (127.0.0.1:9223) +2"), "{text}");
         std::fs::remove_dir_all(workspace).unwrap();
     }
 
@@ -7778,6 +7863,90 @@ fn status_choices_line<T: PartialEq>(
     Line::from(spans)
 }
 
+fn status_browsers_line(
+    app: &AppState,
+    palette: &theme::Palette,
+    status_width: usize,
+    label_style: Style,
+) -> Line<'static> {
+    let label = app.ui_language.text("Browsers", "瀏覽器");
+    let selected = app.selected_browser.as_ref();
+    let selected_text = selected.map_or_else(
+        || "--".to_owned(),
+        |browser| {
+            // The bridge connects by URL only for an active port target.
+            if browser.remote_debug_active
+                && let Some(target) = browser.remote_debug_target.as_deref().filter(|target| *target != "pipe")
+            {
+                format!("{} ({target})", browser.name)
+            } else {
+                browser.name.clone()
+            }
+        },
+    );
+    let others: Vec<_> = app
+        .detected_browsers
+        .iter()
+        .filter(|browser| selected.is_none_or(|selected| browser.name != selected.name))
+        .collect();
+    let gap = terminal_cell_width(STATUS_CHOICE_GAP);
+    let others_width: usize = others
+        .iter()
+        .map(|browser| gap + terminal_cell_width(&browser.name))
+        .sum();
+    // Preserve the status colors even under monochrome themes.
+    let (dot, dot_color) = if app.devtools_running {
+        ("●", Color::Rgb(115, 165, 135))
+    } else if app.mode.browser_enabled() {
+        ("○", Color::Rgb(188, 141, 94))
+    } else {
+        ("○", palette.muted_fg)
+    };
+    let dot_width = terminal_cell_width(dot) + 1;
+    let selected_width = terminal_cell_width(&selected_text);
+    let label_width = if STATUS_LABEL_WIDTH + 3 + dot_width + selected_width + others_width <= status_width {
+        STATUS_LABEL_WIDTH
+    } else {
+        terminal_cell_width(label)
+    };
+    let value_width = status_width.saturating_sub(label_width + 3 + dot_width);
+    let selected_text = trim_line(&selected_text, value_width);
+    let mut remaining = value_width.saturating_sub(terminal_cell_width(&selected_text));
+    let muted = Style::default().fg(palette.muted_fg);
+    let mut spans = vec![
+        Span::styled(format!("  {} ", pad_right_to_cell_width(label, label_width)), label_style),
+        Span::styled(dot, Style::default().fg(dot_color)),
+        Span::raw(" "),
+        Span::styled(
+            selected_text,
+            if selected.is_some() { Style::default().fg(palette.primary_fg) } else { muted },
+        ),
+    ];
+
+    let summarize = others_width > remaining;
+    for (index, browser) in others.iter().enumerate() {
+        let tail = others.len() - index - 1;
+        let suffix_width = if summarize && tail > 0 { format!(" +{tail}").len() } else { 0 };
+        let name_width = gap + terminal_cell_width(&browser.name);
+        if name_width + suffix_width > remaining {
+            let note = format!(" +{}", tail + 1);
+            if note.len() <= remaining {
+                spans.push(Span::styled(note, muted));
+            }
+            break;
+        }
+        spans.extend([
+            Span::raw(STATUS_CHOICE_GAP),
+            Span::styled(
+                browser.name.clone(),
+                if browser.mcp_supported { muted } else { muted.add_modifier(Modifier::DIM) },
+            ),
+        ]);
+        remaining -= name_width;
+    }
+    Line::from(spans)
+}
+
 fn dashboard_link_label(
     name: &'static str,
     short: &'static str,
@@ -8193,13 +8362,6 @@ fn draw_ui(
     });
 
     // ── Status ──
-    let devtools_status: &str = if app.devtools_running {
-        ui_language.text("RUNNING", "執行中")
-    } else if app.mode.browser_enabled() {
-        ui_language.text("STOPPED", "已停止")
-    } else {
-        ui_language.text("N/A", "不適用")
-    };
     let full_mcp_url = app.public_mcp_url();
     let mcp_url_is_revealed = full_mcp_url.is_some() && mcp_url_reveal_remaining.is_some();
     let mcp_url = match (&full_mcp_url, mcp_url_is_revealed) {
@@ -8215,25 +8377,6 @@ fn draw_ui(
             format!("[ EXPOSED {:>2}s ]", seconds)
         }
     });
-    let browser_summary = browser::format_browser_names(&app.detected_browsers);
-    let remote_support_summary = browser::format_remote_debug_names(&app.detected_browsers);
-    let remote_active_summary = browser::format_active_remote_debug_names(&app.detected_browsers);
-    let selected_browser_summary = app
-        .selected_browser
-        .as_ref()
-        .map(|b| format!("{} ({})", b.name, b.binary))
-        .unwrap_or_else(|| "--".into());
-    let selected_target_summary = app
-        .selected_browser
-        .as_ref()
-        .map(|b| {
-            b.remote_debug_target.clone().unwrap_or_else(|| {
-                ui_language
-                    .text("launch new browser instance", "啟動新的瀏覽器執行個體")
-                    .into()
-            })
-        })
-        .unwrap_or_else(|| "--".into());
     let flow_meta_style = Style::default()
         .fg(palette.info_fg)
         .add_modifier(Modifier::BOLD);
@@ -8295,17 +8438,7 @@ fn draw_ui(
             app.tool_mode,
             &palette,
         ),
-        Line::from(vec![
-            status_label("DevTools"),
-            Span::styled(
-                devtools_status,
-                Style::default().fg(if app.devtools_running {
-                    palette.success_fg
-                } else {
-                    palette.muted_fg
-                }),
-            ),
-        ]),
+        status_browsers_line(app, &palette, status_width, status_label_style),
         {
             let mut spans = vec![
                 status_label(ui_language.text("MCP Server URL", "MCP 伺服器 URL")),
@@ -8387,38 +8520,6 @@ fn draw_ui(
             ui_language,
         ),
     ]);
-
-    if !show_guide {
-        status_lines.push(Line::from(vec![
-            status_label(ui_language.text("Local browsers", "本機瀏覽器")),
-            Span::styled(browser_summary, Style::default().fg(palette.title_fg)),
-        ]));
-        status_lines.push(Line::from(vec![
-            status_label(ui_language.text("Remote dbg support", "遠端除錯支援")),
-            Span::styled(remote_support_summary, Style::default().fg(palette.info_fg)),
-        ]));
-        status_lines.push(Line::from(vec![
-            status_label(ui_language.text("Remote dbg active", "遠端除錯啟用")),
-            Span::styled(
-                remote_active_summary,
-                Style::default().fg(palette.success_fg),
-            ),
-        ]));
-        status_lines.push(Line::from(vec![
-            status_label(ui_language.text("Selected browser", "選取的瀏覽器")),
-            Span::styled(
-                selected_browser_summary,
-                Style::default().fg(palette.secondary_fg),
-            ),
-        ]));
-        status_lines.push(Line::from(vec![
-            status_label(ui_language.text("Selected target", "選取的目標")),
-            Span::styled(
-                selected_target_summary,
-                Style::default().fg(palette.info_fg),
-            ),
-        ]));
-    }
 
     let mut bottom_topology = None;
     if show_dashboard {
