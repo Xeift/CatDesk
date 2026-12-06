@@ -18,6 +18,7 @@ mod process_runner;
 mod server;
 mod startup;
 mod state;
+mod token_pricing;
 mod workspace_router;
 mod workspace_tools;
 
@@ -38,8 +39,8 @@ use ratatui::{
 };
 use state::{
     AppState, FLOW_ANIM_CELLS, FlowAnimKind, FlowAnimSegment, FlowDirection, FlowLane,
-    GPT_5_6_AND_EARLIER_USAGE_BUCKET, LogEntry, Mode, ServerUiEvent, SharedState, ShowDetailMode,
-    ToolMode, UiLanguage, UsageTotals, WidgetCornerStyle, app_config_path, flow_anim_lit_count,
+    LogEntry, Mode, ServerUiEvent, SharedState, ShowDetailMode,
+    ToolMode, UiLanguage, UsageSummary, UsageTotals, WidgetCornerStyle, app_config_path, flow_anim_lit_count,
     load_app_config, load_macos_terminal_profile, load_ngrok_authtoken, load_ngrok_domain,
     local_now, save_macos_terminal_profile, save_ngrok_authtoken, save_ngrok_domain,
     save_widget_corner_style, user_home_dir,
@@ -67,8 +68,6 @@ const MCP_URL_REVEAL_BAR_CELLS: usize = 10;
 const STATUS_PANEL_HEIGHT: u16 = TUI_MASCOT_BLOCK_HEIGHT + 6;
 const DASHBOARD_WAITING_RAIL_COLOR: Color = Color::Rgb(91, 112, 134);
 const STATUS_LABEL_WIDTH: usize = 19;
-const GPT_5_6_AND_EARLIER_INPUT_USD_PER_1M: f64 = 5.0;
-const GPT_5_6_AND_EARLIER_OUTPUT_USD_PER_1M: f64 = 30.0;
 const PRICE_DISPLAY_DECIMALS: usize = 6;
 const USAGE_VALUE_WIDTHS: [usize; 5] = [5, 5, 5, 5, 12];
 const FLOW_TELEMETRY_TOKEN_WIDTH: usize = 5;
@@ -292,22 +291,6 @@ fn format_token_compact(value: u64) -> String {
     let decimals = if scaled >= 100.0 { 0 } else { 1 };
     let formatted = format!("{scaled:.prec$}", prec = decimals);
     format!("{}{}", formatted.trim_end_matches(".0"), suffix)
-}
-
-fn estimate_gpt_5_6_and_earlier_usage_cost_usd(usage: &UsageTotals) -> f64 {
-    (usage.tool_input_tokens as f64 * GPT_5_6_AND_EARLIER_OUTPUT_USD_PER_1M
-        + usage.tool_output_tokens as f64 * GPT_5_6_AND_EARLIER_INPUT_USD_PER_1M)
-        / 1_000_000.0
-}
-
-fn estimate_all_time_usage_cost_usd(app: &AppState) -> f64 {
-    app.usage_by_model
-        .iter()
-        .map(|(bucket, usage)| match bucket.as_str() {
-            GPT_5_6_AND_EARLIER_USAGE_BUCKET => estimate_gpt_5_6_and_earlier_usage_cost_usd(usage),
-            _ => panic!("missing pricing for usage bucket `{bucket}`"),
-        })
-        .sum()
 }
 
 fn format_usd_compact(usd: f64) -> String {
@@ -728,6 +711,8 @@ fn formatted_usage_values(usage: &UsageTotals, cost_usd: f64) -> [String; 5] {
 struct UsageAnimationFrame {
     usage: UsageTotals,
     cost_usd: f64,
+    has_priced_tokens: bool,
+    has_unpriced_tokens: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -786,12 +771,11 @@ impl UsageAnimationRow {
         )
     }
 
-    fn update(
-        &mut self,
-        target_usage: &UsageTotals,
-        target_cost_usd: f64,
-        now: Instant,
-    ) -> UsageAnimationFrame {
+    fn update(&mut self, summary: &UsageSummary, now: Instant) -> UsageAnimationFrame {
+        let target_usage = &summary.totals;
+        let target_cost_usd = summary.estimate.usd;
+        let has_priced_tokens = summary.estimate.unpriced_tokens < target_usage.total_tokens;
+        let has_unpriced_tokens = summary.estimate.unpriced_tokens > 0;
         if !self.initialized {
             self.initialized = true;
             self.from_usage = target_usage.clone();
@@ -801,6 +785,8 @@ impl UsageAnimationRow {
             return UsageAnimationFrame {
                 usage: target_usage.clone(),
                 cost_usd: target_cost_usd,
+                has_priced_tokens,
+                has_unpriced_tokens,
             };
         }
 
@@ -838,7 +824,12 @@ impl UsageAnimationRow {
             self.started_at = None;
         }
 
-        UsageAnimationFrame { usage, cost_usd }
+        UsageAnimationFrame {
+            usage,
+            cost_usd,
+            has_priced_tokens,
+            has_unpriced_tokens,
+        }
     }
 }
 
@@ -851,15 +842,13 @@ struct UsageAnimationState {
 impl UsageAnimationState {
     fn frames(
         &mut self,
-        session_usage: &UsageTotals,
-        session_cost_usd: f64,
-        all_time_usage: &UsageTotals,
-        all_time_cost_usd: f64,
+        session_usage: &UsageSummary,
+        all_time_usage: &UsageSummary,
         now: Instant,
     ) -> (UsageAnimationFrame, UsageAnimationFrame) {
         (
-            self.session.update(session_usage, session_cost_usd, now),
-            self.all_time.update(all_time_usage, all_time_cost_usd, now),
+            self.session.update(session_usage, now),
+            self.all_time.update(all_time_usage, now),
         )
     }
 }
@@ -914,12 +903,25 @@ fn usage_line(
         palette.secondary_fg,
     ));
     spans.push(Span::raw("  "));
-    spans.push(Span::styled("$", label_style));
-    spans.extend(usage_value_spans(
-        &values[4],
-        value_widths[4],
-        palette.success_fg,
-    ));
+    if frame.has_unpriced_tokens && !frame.has_priced_tokens {
+        spans.push(Span::styled(
+            ui_language.text("Unpriced", "未估價"),
+            annotation_style,
+        ));
+    } else {
+        spans.push(Span::styled("$", label_style));
+        spans.extend(usage_value_spans(
+            &values[4],
+            value_widths[4],
+            palette.success_fg,
+        ));
+        if frame.has_unpriced_tokens {
+            spans.push(Span::styled(
+                ui_language.text("+ unpriced", "+ 未估價"),
+                annotation_style,
+            ));
+        }
+    }
 
     Line::from(spans)
 }
@@ -950,7 +952,7 @@ fn format_last_tool_call_elapsed(last_tool_call_ms: Option<u128>, now_millis: u1
 }
 
 fn flow_telemetry_line(
-    usage: Option<&UsageTotals>,
+    usage: Option<&UsageSummary>,
     request_count: u64,
     last_tool_call_ms: Option<u128>,
     now_millis: u128,
@@ -966,13 +968,19 @@ fn flow_telemetry_line(
     let meta_value_style = Style::default().fg(palette.title_fg);
 
     let input = usage
-        .map(|usage| format_token_compact(usage.tool_input_tokens))
+        .map(|usage| format_token_compact(usage.totals.tool_input_tokens))
         .unwrap_or_else(|| "--".to_string());
     let output = usage
-        .map(|usage| format_token_compact(usage.tool_output_tokens))
+        .map(|usage| format_token_compact(usage.totals.tool_output_tokens))
         .unwrap_or_else(|| "--".to_string());
     let cost = usage
-        .map(|usage| format_usd_compact(estimate_gpt_5_6_and_earlier_usage_cost_usd(usage)))
+        .map(|usage| {
+            if usage.estimate.unpriced_tokens > 0 {
+                "?".to_string()
+            } else {
+                format_usd_compact(usage.estimate.usd)
+            }
+        })
         .unwrap_or_else(|| "--".to_string());
     let elapsed = format_last_tool_call_elapsed(last_tool_call_ms, now_millis);
 
@@ -987,7 +995,7 @@ fn flow_telemetry_line(
     } else {
         label_style
     };
-    let cost_style = if usage.is_some() {
+    let cost_style = if usage.is_some_and(|usage| usage.estimate.unpriced_tokens == 0) {
         price_style
     } else {
         label_style
@@ -3733,12 +3741,11 @@ mod tests {
     #[test]
     fn flow_telemetry_renders_request_meta() {
         let palette = TUI_PALETTE;
-        let usage = super::state::UsageTotals {
-            tool_input_tokens: 22,
-            tool_output_tokens: 217,
-            total_tokens: 239,
-            tool_call_count: 1,
-        };
+        let usage = super::state::UsageSummary::for_call(
+            super::token_pricing::rate_for_model("gpt-6.2-astra"),
+            22,
+            217,
+        );
         let line = super::flow_telemetry_line(
             Some(&usage),
             22,
@@ -3752,25 +3759,18 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect::<String>();
         assert!(text.contains("⟨Req 22 · 81.6 s⟩"));
+        assert!(text.contains("$0.002616"), "{text}");
+        assert!(!text.contains("≈$"), "{text}");
     }
 
     #[test]
     fn flow_telemetry_does_not_shift_when_values_gain_digits() {
         let palette = TUI_PALETTE;
-        let before = super::state::UsageTotals {
-            tool_input_tokens: 9,
-            tool_output_tokens: 99,
-            total_tokens: 108,
-            tool_call_count: 1,
-        };
-        let after = super::state::UsageTotals {
-            tool_input_tokens: 10,
-            tool_output_tokens: 100,
-            total_tokens: 110,
-            tool_call_count: 1,
-        };
+        let rate = super::token_pricing::rate_for_model("gpt-6.2-astra");
+        let before = super::state::UsageSummary::for_call(rate, 9, 99);
+        let after = super::state::UsageSummary::for_call(rate, 10, 100);
 
-        let line_text = |usage: &super::state::UsageTotals, requests, now_millis| {
+        let line_text = |usage: &super::state::UsageSummary, requests, now_millis| {
             super::center_dashboard_detail(
                 super::flow_telemetry_line(Some(usage), requests, Some(10_000), now_millis, &palette),
                 34,
@@ -3805,6 +3805,8 @@ mod tests {
                 tool_call_count: 9,
             },
             cost_usd: 0.001,
+            has_priced_tokens: true,
+            has_unpriced_tokens: false,
         };
         let after = super::UsageAnimationFrame {
             usage: super::state::UsageTotals {
@@ -3814,6 +3816,8 @@ mod tests {
                 tool_call_count: 10,
             },
             cost_usd: 0.01,
+            has_priced_tokens: true,
+            has_unpriced_tokens: false,
         };
 
         let line_text = |frame: &super::UsageAnimationFrame| {
@@ -3843,6 +3847,39 @@ mod tests {
             super::terminal_cell_width(&before_text),
             super::terminal_cell_width(&after_text)
         );
+    }
+
+    #[test]
+    fn token_status_distinguishes_unpriced_usage_and_mixed_totals() {
+        let render = |summary: &super::UsageSummary| {
+            let mut row = super::UsageAnimationRow::default();
+            let frame = row.update(summary, std::time::Instant::now());
+            super::usage_line(
+                &frame,
+                ratatui::text::Span::raw("Session "),
+                &TUI_PALETTE,
+                &super::USAGE_VALUE_WIDTHS,
+                UiLanguage::TraditionalChinese,
+            )
+            .to_string()
+        };
+
+        let mut summary = super::UsageSummary::for_call(None, 100, 20);
+        let unpriced = render(&summary);
+        assert!(unpriced.contains("未估價"), "{unpriced}");
+        assert!(!unpriced.contains('$'), "{unpriced}");
+
+        let priced = super::UsageSummary::for_call(
+            super::token_pricing::rate_for_model("gpt-6.2-astra"),
+            100,
+            20,
+        );
+        summary.totals.merge(&priced.totals);
+        summary.estimate.merge(priced.estimate);
+        let mixed = render(&summary);
+        assert!(mixed.contains("$0.00416"), "{mixed}");
+        assert!(!mixed.contains("≈$"), "{mixed}");
+        assert!(mixed.contains("+ 未估價"), "{mixed}");
     }
 
     #[test]
@@ -4564,6 +4601,7 @@ mod tests {
             dashboard_session: Some(dashboard_session_key("Hn4Q8rB")),
             events: vec!["tools/call:read".into()],
             direction: FlowDirection::Forward,
+            turn_usage: None,
         });
         let motion = app.flows[0].anim_queue.front_mut().unwrap();
         motion.start_cells = super::FLOW_ROW_CELLS;
@@ -8437,18 +8475,10 @@ fn draw_ui(
     let status_content_height = status_height.saturating_sub(4) as usize;
     let flow_block_lines = 2;
 
-    let all_time_usage_totals = app.all_time_usage_totals();
-    let session_usage_cost_usd =
-        estimate_gpt_5_6_and_earlier_usage_cost_usd(&app.session_usage_totals);
-    let all_time_usage_cost_usd = estimate_all_time_usage_cost_usd(app);
+    let all_time_usage = app.all_time_usage();
     let usage_widths = USAGE_VALUE_WIDTHS;
-    let (session_usage_frame, all_time_usage_frame) = usage_animation.frames(
-        &app.session_usage_totals,
-        session_usage_cost_usd,
-        &all_time_usage_totals,
-        all_time_usage_cost_usd,
-        Instant::now(),
-    );
+    let (session_usage_frame, all_time_usage_frame) =
+        usage_animation.frames(&app.session_usage, &all_time_usage, Instant::now());
     let mut status_lines: Vec<Line> = vec![
         status_choices_line(
             label_with_width(mode_title, choice_label_width),

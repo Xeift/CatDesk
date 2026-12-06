@@ -12,6 +12,9 @@ use uuid::Uuid;
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
 use crate::mascot::{self, MascotPack};
+use crate::token_pricing::{
+    self, LEGACY_USAGE_BUCKET, ModelRate, UNPRICED_USAGE_BUCKET, UsageEstimate,
+};
 
 /// Log entry displayed in the TUI.
 #[derive(Clone)]
@@ -29,7 +32,7 @@ pub struct FlowLane {
     pub(crate) dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
     pub short_id: String,
     pub events: Vec<String>,
-    pub turn_usage: Option<UsageTotals>,
+    pub turn_usage: Option<UsageSummary>,
     pub bootstrap_status_active: bool,
     pub bootstrap_progress: FlowBootstrapProgress,
     pub bootstrap_status_close_deadline_ms: Option<u128>,
@@ -68,8 +71,6 @@ impl FlowBootstrapProgress {
 
 const APP_CONFIG_DIR_NAME: &str = ".catdesk";
 const APP_CONFIG_FILE_NAME: &str = "config.toml";
-pub const GPT_5_6_AND_EARLIER_USAGE_BUCKET: &str = "through-gpt-5.6";
-pub const CURRENT_USAGE_BUCKET: &str = GPT_5_6_AND_EARLIER_USAGE_BUCKET;
 /// Bump only when an existing ChatGPT connector must be removed and added again.
 pub const CURRENT_CHATGPT_CONNECTOR_REVISION: u32 = 6;
 
@@ -126,6 +127,27 @@ impl UsageTotals {
             .tool_input_tokens
             .saturating_add(self.tool_output_tokens);
         self
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UsageSummary {
+    pub(crate) totals: UsageTotals,
+    pub(crate) estimate: UsageEstimate,
+}
+
+impl UsageSummary {
+    pub(crate) fn for_call(
+        rate: Option<ModelRate>,
+        tool_input_tokens: u64,
+        tool_output_tokens: u64,
+    ) -> Self {
+        let mut totals = UsageTotals::default();
+        totals.accumulate(tool_input_tokens, tool_output_tokens, 1);
+        Self {
+            totals,
+            estimate: UsageEstimate::from_tool_tokens(rate, tool_input_tokens, tool_output_tokens),
+        }
     }
 }
 
@@ -491,7 +513,7 @@ impl AppConfig {
             (Some(legacy), None) => {
                 let _legacy_total_tokens = legacy.total_tokens;
                 config.usage_by_model.insert(
-                    GPT_5_6_AND_EARLIER_USAGE_BUCKET.to_string(),
+                    LEGACY_USAGE_BUCKET.to_string(),
                     UsageTotals {
                         tool_input_tokens: legacy.input_tokens,
                         tool_output_tokens: legacy.output_tokens,
@@ -557,6 +579,7 @@ pub enum ServerUiEvent {
         dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
         events: Vec<String>,
         direction: FlowDirection,
+        turn_usage: Option<UsageSummary>,
     },
     RecordBootstrapDiscoverResponse {
         flow_id: String,
@@ -571,11 +594,6 @@ pub enum ServerUiEvent {
         flow_id: String,
         tool_name: String,
         success: bool,
-    },
-    RecordTurnUsage {
-        flow_id: String,
-        tool_input_tokens: u64,
-        tool_output_tokens: u64,
     },
     BeginFlowClose {
         flow_id: String,
@@ -715,7 +733,7 @@ pub struct AppState {
     persisted_usage_by_model: BTreeMap<String, UsageTotals>,
     usage_reset_requested: bool,
     persisted_config: AppConfig,
-    pub session_usage_totals: UsageTotals,
+    pub(crate) session_usage: UsageSummary,
     pub command_jobs: CommandJobManager,
     config_path: PathBuf,
     pub server_handle: Option<tokio::task::JoinHandle<()>>,
@@ -1073,7 +1091,7 @@ impl AppState {
             persisted_usage_by_model,
             usage_reset_requested: false,
             persisted_config,
-            session_usage_totals: UsageTotals::default(),
+            session_usage: UsageSummary::default(),
             command_jobs: CommandJobManager::new(),
             config_path,
             server_handle: None,
@@ -1221,11 +1239,20 @@ impl AppState {
     }
 
     pub fn all_time_usage_totals(&self) -> UsageTotals {
-        let mut totals = UsageTotals::default();
-        for usage in self.usage_by_model.values() {
-            totals.merge(usage);
+        self.all_time_usage().totals
+    }
+
+    pub(crate) fn all_time_usage(&self) -> UsageSummary {
+        let mut summary = UsageSummary::default();
+        for (bucket, usage) in &self.usage_by_model {
+            summary.totals.merge(usage);
+            summary.estimate.merge(UsageEstimate::from_tool_tokens(
+                token_pricing::rate_for_bucket(bucket),
+                usage.tool_input_tokens,
+                usage.tool_output_tokens,
+            ));
         }
-        totals
+        summary
     }
 
     pub fn reset_token_billing(&mut self) {
@@ -1234,7 +1261,12 @@ impl AppState {
         self.usage_reset_requested = true;
     }
 
-    pub fn record_turn_usage(&mut self, tool_input_tokens: u64, tool_output_tokens: u64) {
+    pub(crate) fn record_turn_usage(
+        &mut self,
+        rate: Option<ModelRate>,
+        tool_input_tokens: u64,
+        tool_output_tokens: u64,
+    ) -> UsageSummary {
         if !self.usage_reset_requested {
             if let Ok(config) = AppConfig::load_from_path(&self.config_path) {
                 if config.usage_epoch != self.persisted_config.usage_epoch {
@@ -1244,12 +1276,15 @@ impl AppState {
                 }
             }
         }
+        let bucket = rate.map_or(UNPRICED_USAGE_BUCKET, |rate| rate.model_id);
+        let usage = UsageSummary::for_call(rate, tool_input_tokens, tool_output_tokens);
         self.usage_by_model
-            .entry(CURRENT_USAGE_BUCKET.to_string())
+            .entry(bucket.to_string())
             .or_default()
-            .accumulate(tool_input_tokens, tool_output_tokens, 1);
-        self.session_usage_totals
-            .accumulate(tool_input_tokens, tool_output_tokens, 1);
+            .merge(&usage.totals);
+        self.session_usage.totals.merge(&usage.totals);
+        self.session_usage.estimate.merge(usage.estimate);
+        usage
     }
 
     pub fn apply_server_ui_event(&mut self, event: ServerUiEvent) {
@@ -1270,17 +1305,24 @@ impl AppState {
                 dashboard_session,
                 events,
                 direction,
+                turn_usage,
             } => {
                 if let Some(flow) = self.flows.iter_mut().find(|flow| flow.flow_id == flow_id)
                     && flow.dashboard_session != dashboard_session
                 {
                     flow.anim_queue.clear();
+                    flow.turn_usage = None;
                 }
                 self.record_flow(&flow_id, &events, direction);
                 if !events.is_empty()
                     && let Some(flow) = self.flows.first_mut()
                 {
                     flow.dashboard_session = dashboard_session;
+                    if direction == FlowDirection::Backward
+                        && events.iter().any(|event| event.starts_with("tools/call:"))
+                    {
+                        flow.turn_usage = turn_usage;
+                    }
                 }
             }
             ServerUiEvent::RecordBootstrapDiscoverResponse { flow_id, success } => {
@@ -1299,13 +1341,6 @@ impl AppState {
                 success,
             } => {
                 self.record_bootstrap_widget_read_response(&flow_id, &tool_name, success);
-            }
-            ServerUiEvent::RecordTurnUsage {
-                flow_id,
-                tool_input_tokens,
-                tool_output_tokens,
-            } => {
-                self.record_flow_turn_usage(&flow_id, tool_input_tokens, tool_output_tokens);
             }
             ServerUiEvent::BeginFlowClose { flow_id } => {
                 self.begin_flow_close(&flow_id);
@@ -1462,22 +1497,6 @@ impl AppState {
             .loaded_widget_tool_names
             .insert(tool_name.to_string());
         self.sync_flow_bootstrap_progress(flow_id);
-    }
-
-    pub fn record_flow_turn_usage(
-        &mut self,
-        flow_id: &str,
-        tool_input_tokens: u64,
-        tool_output_tokens: u64,
-    ) {
-        let flow = self
-            .flows
-            .iter_mut()
-            .find(|flow| flow.flow_id == flow_id)
-            .expect("tool usage received for unknown flow");
-        let mut usage = UsageTotals::default();
-        usage.accumulate(tool_input_tokens, tool_output_tokens, 1);
-        flow.turn_usage = Some(usage);
     }
 
     pub fn begin_flow_close(&mut self, flow_id: &str) {
@@ -1740,7 +1759,7 @@ mod tests {
         assert_eq!(all_time_usage.tool_output_tokens, 34);
         assert_eq!(all_time_usage.total_tokens, 154);
         assert_eq!(all_time_usage.tool_call_count, 7);
-        assert_eq!(app.session_usage_totals, UsageTotals::default());
+        assert_eq!(app.session_usage.totals, UsageTotals::default());
 
         let migrated = std::fs::read_to_string(&config_path).expect("read migrated config");
         assert!(!migrated.contains("[usageTotals]"));
@@ -1818,17 +1837,18 @@ toolCallCount = 1
         app.tool_mode = ToolMode::MultiTools;
         app.handoff_enabled = true;
         app.usage_by_model
-            .entry(CURRENT_USAGE_BUCKET.to_string())
+            .entry(LEGACY_USAGE_BUCKET.to_string())
             .or_default()
             .accumulate(12, 8, 3);
-        app.session_usage_totals.accumulate(100, 200, 1);
+        app.session_usage =
+            UsageSummary::for_call(token_pricing::rate_for_model("gpt-6.2-astra"), 100, 200);
         app.persist_state().expect("persist state");
 
         let saved = AppConfig::load_from_path(&config_path).expect("load config file");
         assert!(saved.handoff_enabled);
         let saved_usage = saved
             .usage_by_model
-            .get(CURRENT_USAGE_BUCKET)
+            .get(LEGACY_USAGE_BUCKET)
             .expect("saved current usage bucket");
         assert_eq!(saved_usage.tool_input_tokens, 12);
         assert_eq!(saved_usage.tool_output_tokens, 8);
@@ -1845,7 +1865,9 @@ toolCallCount = 1
         assert_eq!(reloaded.mode, Mode::Computer);
         assert_eq!(reloaded.tool_mode, ToolMode::ReadOnly);
         assert!(reloaded.handoff_enabled);
-        assert_eq!(reloaded.session_usage_totals, UsageTotals::default());
+        assert_eq!(reloaded.session_usage.totals, UsageTotals::default());
+        assert_eq!(reloaded.session_usage.estimate, UsageEstimate::default());
+        assert!((reloaded.all_time_usage().estimate.usd - 0.0004).abs() < 1e-12);
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir(workspace);
@@ -1864,7 +1886,7 @@ toolCallCount = 1
         let mut router_config = AppConfig::default();
         router_config
             .usage_by_model
-            .entry(CURRENT_USAGE_BUCKET.to_string())
+            .entry(LEGACY_USAGE_BUCKET.to_string())
             .or_default()
             .accumulate(10, 5, 1);
         router_config
@@ -1884,8 +1906,9 @@ toolCallCount = 1
         )
         .expect("create second worker state");
 
-        first_worker.record_turn_usage(100, 50);
-        second_worker.record_turn_usage(40, 10);
+        first_worker.record_turn_usage(token_pricing::rate_for_model("gpt-6.2-astra"), 100, 50);
+        second_worker.record_turn_usage(token_pricing::rate_for_model("gpt-6-luna"), 40, 10);
+        second_worker.record_turn_usage(None, 3, 4);
         first_worker.persist_state().expect("persist first worker");
         second_worker
             .persist_state()
@@ -1893,12 +1916,26 @@ toolCallCount = 1
 
         let shared_config =
             AppConfig::load_from_path(&router_config_path).expect("reload shared config");
-        let usage = shared_config
-            .usage_by_model
-            .get(CURRENT_USAGE_BUCKET)
-            .expect("shared usage");
-        assert_eq!(usage.total_tokens, 215);
-        assert_eq!(usage.tool_call_count, 3);
+        assert_eq!(
+            shared_config.usage_by_model[LEGACY_USAGE_BUCKET].total_tokens,
+            15
+        );
+        assert_eq!(
+            shared_config.usage_by_model["gpt-6.2-astra"].total_tokens,
+            150
+        );
+        assert_eq!(shared_config.usage_by_model["gpt-6-luna"].total_tokens, 50);
+        assert_eq!(
+            shared_config.usage_by_model[UNPRICED_USAGE_BUCKET].total_tokens,
+            7
+        );
+        let summary = second_worker.all_time_usage();
+        assert_eq!(summary.totals.total_tokens, 222);
+        assert_eq!(summary.totals.tool_call_count, 4);
+        assert!((summary.estimate.usd - 0.004746).abs() < 1e-12);
+        assert_eq!(summary.estimate.unpriced_tokens, 7);
+        assert_eq!(first_worker.session_usage.totals.total_tokens, 150);
+        assert_eq!(second_worker.session_usage.totals.total_tokens, 57);
 
         let _ = std::fs::remove_file(router_config_path);
         let _ = std::fs::remove_dir_all(workspace);
@@ -1919,9 +1956,9 @@ toolCallCount = 1
         let mut second =
             AppState::from_config_path(8788, root.to_string_lossy().into_owned(), path.clone())
                 .unwrap();
-        first.record_turn_usage(100, 50);
+        first.record_turn_usage(token_pricing::rate_for_model("gpt-6.2-astra"), 100, 50);
         first.persist_state().unwrap();
-        second.record_turn_usage(20, 10);
+        second.record_turn_usage(token_pricing::rate_for_model("gpt-6-luna"), 20, 10);
         second.persist_state().unwrap();
         first.reset_token_billing();
         first.persist_state().unwrap();
@@ -1931,7 +1968,7 @@ toolCallCount = 1
                 .usage_by_model
                 .is_empty()
         );
-        second.record_turn_usage(1, 2);
+        second.record_turn_usage(None, 1, 2);
         second.persist_state().unwrap();
         let config = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(
@@ -1957,7 +1994,7 @@ toolCallCount = 1
         let mut app =
             AppState::from_config_path(8787, root.to_string_lossy().into_owned(), path.clone())
                 .unwrap();
-        app.record_turn_usage(100, 70);
+        app.record_turn_usage(None, 100, 70);
         app.persist_state().unwrap();
         assert!(app.all_time_usage_totals().total_tokens > 0);
         app.reset_token_billing();
@@ -1967,7 +2004,7 @@ toolCallCount = 1
             AppState::from_config_path(8787, root.to_string_lossy().into_owned(), path.clone())
                 .unwrap();
         assert_eq!(reloaded.all_time_usage_totals().total_tokens, 0);
-        reloaded.record_turn_usage(2, 3);
+        reloaded.record_turn_usage(None, 2, 3);
         reloaded.persist_state().unwrap();
         assert_eq!(
             AppConfig::load_from_path(&path)
@@ -2005,7 +2042,7 @@ toolCallCount = 1
         second.persist_state().unwrap();
 
         first.server_running = true;
-        first.record_turn_usage(3, 4);
+        first.record_turn_usage(None, 3, 4);
         first.persist_state().unwrap();
         assert_eq!(
             (first.mode, first.tool_mode),
@@ -2061,13 +2098,13 @@ toolCallCount = 1
             .persist_state()
             .expect("persist workspace B language");
 
-        workspace_a.record_turn_usage(10, 5);
+        workspace_a.record_turn_usage(None, 10, 5);
         workspace_a
             .persist_state()
             .expect("persist workspace A usage");
         assert_eq!(workspace_a.ui_language, UiLanguage::TraditionalChinese);
 
-        workspace_a.record_turn_usage(3, 2);
+        workspace_a.record_turn_usage(None, 3, 2);
         workspace_a
             .persist_state()
             .expect("persist workspace A usage again");
@@ -2375,17 +2412,24 @@ toolCallCount = 0
             &["tools/call:read".to_string()],
             FlowDirection::Forward,
         );
-        app.record_flow_turn_usage("stateless", 123, 45);
+        app.apply_server_ui_event(ServerUiEvent::RecordFlow {
+            flow_id: "stateless".into(),
+            dashboard_session: None,
+            events: vec!["tools/call:read".into()],
+            direction: FlowDirection::Backward,
+            turn_usage: Some(UsageSummary::for_call(None, 123, 45)),
+        });
 
         let usage = app
             .flows
             .first()
             .and_then(|flow| flow.turn_usage.as_ref())
             .expect("missing turn usage");
-        assert_eq!(usage.tool_input_tokens, 123);
-        assert_eq!(usage.tool_output_tokens, 45);
-        assert_eq!(usage.total_tokens, 168);
-        assert_eq!(usage.tool_call_count, 1);
+        assert_eq!(usage.totals.tool_input_tokens, 123);
+        assert_eq!(usage.totals.tool_output_tokens, 45);
+        assert_eq!(usage.totals.total_tokens, 168);
+        assert_eq!(usage.totals.tool_call_count, 1);
+        assert_eq!(usage.estimate.unpriced_tokens, 168);
 
         app.record_flow(
             "stateless",

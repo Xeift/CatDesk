@@ -28,9 +28,10 @@ use crate::instruction_model::{self, Selection};
 use crate::mcp::{self, JsonRpcRequest, WIDGET_PAYLOAD_META_KEY};
 use crate::state::{
     AgentsPathMode, FlowBootstrapWidget, FlowDirection, ServerUiEvent, SharedState, ShowDetailMode,
-    TokenStatsLayout, UsageTotals, parse_seed_hex, save_agents_path_mode, save_show_detail_mode,
+    TokenStatsLayout, UsageSummary, parse_seed_hex, save_agents_path_mode, save_show_detail_mode,
     save_token_stats_layout,
 };
+use crate::token_pricing::ModelRate;
 use crate::workspace_router::{self, DashboardSessionKey};
 
 const STATELESS_FLOW_ID: &str = "stateless";
@@ -80,6 +81,7 @@ struct ServerState {
 struct InstructionGate {
     completed: AtomicBool,
     pending_other: Mutex<HashSet<Option<DashboardSessionKey>>>,
+    session_rates: Mutex<HashMap<DashboardSessionKey, ModelRate>>,
 }
 
 impl InstructionGate {
@@ -87,6 +89,7 @@ impl InstructionGate {
         Self {
             completed: AtomicBool::new(completed),
             pending_other: Mutex::new(HashSet::new()),
+            session_rates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -107,9 +110,22 @@ impl InstructionGate {
         }
     }
 
-    async fn complete(&self, session: Option<DashboardSessionKey>) {
+    async fn complete(&self, session: Option<DashboardSessionKey>, model_rate: Option<ModelRate>) {
         self.pending_other.lock().await.remove(&session);
+        if let Some(session) = session {
+            let mut rates = self.session_rates.lock().await;
+            if let Some(rate) = model_rate {
+                rates.insert(session, rate);
+            } else {
+                rates.remove(&session);
+            }
+        }
         self.completed.store(true, Ordering::Release);
+    }
+
+    async fn session_rate(&self, session: Option<DashboardSessionKey>) -> Option<ModelRate> {
+        let key = session?;
+        self.session_rates.lock().await.get(&key).copied()
     }
 }
 
@@ -1057,25 +1073,30 @@ fn turn_token_usage_for_response(
     )
 }
 
-fn attach_history_usage(result: &mut Option<Value>, usage_totals: &UsageTotals) {
-    let Some(result_obj) = result.as_mut().and_then(Value::as_object_mut) else {
-        return;
-    };
-    let history_usage = json!({
-        "inputTokens": usage_totals.tool_input_tokens,
-        "outputTokens": usage_totals.tool_output_tokens,
-        "totalTokens": usage_totals.total_tokens,
-    });
-    let history_tool_call_count = json!(usage_totals.tool_call_count);
-    if let Some(widget_payload) = result_obj
-        .get_mut("_meta")
-        .and_then(Value::as_object_mut)
+fn attach_widget_usage(result: &mut Option<Value>, turn: &UsageSummary, history: &UsageSummary) {
+    let Some(widget_payload) = result
+        .as_mut()
+        .and_then(|result| result.get_mut("_meta"))
         .and_then(|meta| meta.get_mut(WIDGET_PAYLOAD_META_KEY))
         .and_then(Value::as_object_mut)
-    {
-        widget_payload.insert("historyTurnTokenUsage".to_string(), history_usage);
-        widget_payload.insert("historyToolCallCount".to_string(), history_tool_call_count);
+    else {
+        return;
+    };
+    for (key, usage) in [("turnTokenUsage", turn), ("historyTurnTokenUsage", history)] {
+        widget_payload.insert(
+            key.to_string(),
+            mcp::widget_token_usage(
+                usage.totals.tool_input_tokens,
+                usage.totals.tool_output_tokens,
+                usage.totals.total_tokens,
+                usage.estimate,
+            ),
+        );
     }
+    widget_payload.insert(
+        "historyToolCallCount".to_string(),
+        json!(history.totals.tool_call_count),
+    );
 }
 
 // ── GET /<slug> — health ───────────────────────────────────
@@ -2812,7 +2833,7 @@ mod tests {
     }
 
     #[test]
-    fn attach_history_usage_updates_widget_payload_meta() {
+    fn attach_widget_usage_sends_priced_subtotals_and_unpriced_tokens() {
         let mut result = Some(json!({
             "structuredContent": {
                 "schema": "catdesk.review.v1"
@@ -2829,14 +2850,21 @@ mod tests {
                 }
             }
         }));
-        let usage_totals = UsageTotals {
-            tool_input_tokens: 120,
-            tool_output_tokens: 34,
-            total_tokens: 154,
-            tool_call_count: 7,
+        let turn = UsageSummary::for_call(None, 11, 22);
+        let history = UsageSummary {
+            totals: crate::state::UsageTotals {
+                tool_input_tokens: 120,
+                tool_output_tokens: 34,
+                total_tokens: 154,
+                tool_call_count: 7,
+            },
+            estimate: crate::token_pricing::UsageEstimate {
+                usd: 0.012,
+                unpriced_tokens: 33,
+            },
         };
 
-        attach_history_usage(&mut result, &usage_totals);
+        attach_widget_usage(&mut result, &turn, &history);
 
         let structured = result
             .as_ref()
@@ -2850,6 +2878,16 @@ mod tests {
 
         assert!(structured.get("historyTurnTokenUsage").is_none());
         assert!(structured.get("historyToolCallCount").is_none());
+        assert_eq!(widget_payload["turnTokenUsage"]["estimatedUsd"], 0.0);
+        assert_eq!(widget_payload["turnTokenUsage"]["unpricedTokens"], 33);
+        assert_eq!(
+            widget_payload["historyTurnTokenUsage"]["estimatedUsd"],
+            0.012
+        );
+        assert_eq!(
+            widget_payload["historyTurnTokenUsage"]["unpricedTokens"],
+            33
+        );
         assert_eq!(
             widget_payload
                 .get("historyTurnTokenUsage")
@@ -3363,7 +3401,7 @@ mod tests {
         let usage = app.all_time_usage_totals();
         assert!(usage.total_tokens > 0);
         assert_eq!(usage.tool_call_count, 3);
-        assert_eq!(app.session_usage_totals, usage);
+        assert_eq!(app.session_usage.totals, usage);
         drop(app);
 
         let _ = std::fs::remove_file(workspace_root.join("hello.txt"));
@@ -3439,7 +3477,7 @@ mod tests {
         let all_time_usage = app.all_time_usage_totals();
         assert!(all_time_usage.total_tokens > 0);
         assert_eq!(all_time_usage.tool_call_count, 1);
-        assert_eq!(app.session_usage_totals, all_time_usage);
+        assert_eq!(app.session_usage.totals, all_time_usage);
         assert!(matches!(app.mode, Mode::Both));
         assert!(matches!(app.tool_mode, ToolMode::MultiTools));
         drop(app);
@@ -3669,8 +3707,9 @@ mod tests {
         worker.show_detail_mode = ShowDetailMode::Disable;
         let mcp_path = worker.mcp_path();
         let (worker_tx, _worker_rx) = unbounded_channel();
+        let worker_state = Arc::new(Mutex::new(worker));
         let worker_server = router(
-            Arc::new(Mutex::new(worker)),
+            worker_state.clone(),
             None,
             CommandJobManager::new(),
             mcp_path,
@@ -3843,6 +3882,78 @@ mod tests {
         assert_eq!(sessions[&a], Some(("GPT-6.1 Sol".into(), "Dot")));
         assert_eq!(sessions[&b], Some(("vendor/model-test".into(), "Work")));
         assert_eq!(sessions[&c], Some(("Unknown".into(), "Dot")));
+
+        worker_state.lock().await.show_detail_mode = ShowDetailMode::Expanded;
+        let luna = call(
+            "model-session-b",
+            instruction,
+            json!({"model_id": "gpt-6", "variant": "luna", "environment": "work"}),
+        )
+        .await;
+        assert_eq!(success(&luna), Some(true), "{luna}");
+
+        let assert_read_price = async |session: &str, bucket: &str, rates: Option<(f64, f64)>| {
+            let before = worker_state.lock().await.usage_by_model.clone();
+            let response = call(session, "read", json!({"paths": ["test.txt"]})).await;
+            assert_eq!(
+                response["result"]["structuredContent"]["files"][0]["text"],
+                "ready"
+            );
+            let widget = &response["result"]["_meta"][WIDGET_PAYLOAD_META_KEY];
+            let turn = &widget["turnTokenUsage"];
+            let tool_input = turn["inputTokens"].as_u64().unwrap();
+            let tool_output = turn["outputTokens"].as_u64().unwrap();
+            let total = turn["totalTokens"].as_u64().unwrap();
+            assert!(tool_input > 0 && tool_output > 0);
+            assert_eq!(total, tool_input + tool_output);
+            let expected_usd = rates.map_or(0.0, |(llm_input, llm_output)| {
+                (tool_input as f64 * llm_output + tool_output as f64 * llm_input) / 1_000_000.0
+            });
+            let actual_usd = turn["estimatedUsd"].as_f64().unwrap();
+            assert!(
+                (expected_usd - actual_usd).abs() < 1e-12,
+                "{session}: {turn}"
+            );
+            assert_eq!(
+                turn["unpricedTokens"],
+                if rates.is_some() { 0 } else { total }
+            );
+
+            let mut expected = before;
+            expected
+                .entry(bucket.to_string())
+                .or_default()
+                .accumulate(tool_input, tool_output, 1);
+            let worker = worker_state.lock().await;
+            assert_eq!(expected, worker.usage_by_model);
+            let history = worker.all_time_usage();
+            assert_eq!(
+                widget["historyTurnTokenUsage"]["unpricedTokens"],
+                history.estimate.unpriced_tokens
+            );
+            assert!(
+                (widget["historyTurnTokenUsage"]["estimatedUsd"]
+                    .as_f64()
+                    .unwrap()
+                    - history.estimate.usd)
+                    .abs()
+                    < 1e-12
+            );
+        };
+        let unpriced = crate::token_pricing::UNPRICED_USAGE_BUCKET;
+        assert_read_price("model-session-a", "gpt-6.1-sol", Some((2.0, 10.0))).await;
+        assert_read_price("model-session-b", "gpt-6-luna", Some((0.10, 0.50))).await;
+        assert_read_price("model-session-a", "gpt-6.1-sol", Some((2.0, 10.0))).await;
+        assert_read_price("model-session-c", unpriced, None).await;
+
+        let no_variant = call(
+            "model-session-b",
+            instruction,
+            json!({"model_id": "gpt-6", "variant": "unknown", "environment": "work"}),
+        )
+        .await;
+        assert_eq!(success(&no_variant), Some(true), "{no_variant}");
+        assert_read_price("model-session-b", unpriced, None).await;
 
         drop(client);
         workspace_router::unregister_workspace(&workspace_root, port).unwrap();
@@ -4638,6 +4749,7 @@ async fn post_mcp_inner(
         dashboard_session,
         events: vec![request_flow_event.clone()],
         direction: FlowDirection::Forward,
+        turn_usage: None,
     });
 
     let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
@@ -4714,11 +4826,19 @@ async fn post_mcp_inner(
             dashboard_session,
             events: vec![request_flow_event],
             direction: FlowDirection::Backward,
+            turn_usage: None,
         });
         return response;
     }
 
     let show_detail_mode = show_detail_mode.unwrap_or(app_show_detail_mode);
+    // Capture the rate when the call starts. Another request may update the
+    // reported model while this tool is running.
+    let mut model_rate = if req.method == "tools/call" && matches!(selection, Ok(None)) {
+        s.instruction_gate.session_rate(dashboard_session).await
+    } else {
+        None
+    };
     let model_message = match selection {
         Err(message) => Some(message),
         Ok(Some(choice)) => {
@@ -4750,33 +4870,33 @@ async fn post_mcp_inner(
     };
 
     let mut response_json: Option<Value> = None;
+    let mut turn_usage = None;
     if let Some(resp) = response {
         let mut resp = resp;
         if req.method == "tools/call" {
-            if matches!(selection, Ok(Some(choice)) if choice != Selection::Others)
+            if let Ok(Some(choice)) = selection
                 && resp.error.is_none()
                 && resp
                     .result
                     .as_ref()
                     .is_some_and(instruction_result_succeeded)
+                && let Some(report) = choice.report()
             {
-                s.instruction_gate.complete(dashboard_session).await;
+                model_rate = report.model_rate();
+                s.instruction_gate
+                    .complete(dashboard_session, model_rate)
+                    .await;
             }
-            let turn_token_usage = turn_token_usage_for_response(&req, resp.result.as_ref());
-            let usage_totals = {
+            if let Some((tool_input_tokens, tool_output_tokens)) =
+                turn_token_usage_for_response(&req, resp.result.as_ref())
+            {
                 let mut app = s.app.lock().await;
-                if let Some((tool_input_tokens, tool_output_tokens)) = turn_token_usage {
-                    app.record_turn_usage(tool_input_tokens, tool_output_tokens);
-                    let _ = s.ui_events.send(ServerUiEvent::RecordTurnUsage {
-                        flow_id: STATELESS_FLOW_ID.to_string(),
-                        tool_input_tokens,
-                        tool_output_tokens,
-                    });
-                    app.persist_state_with_log();
-                }
-                app.all_time_usage_totals()
-            };
-            attach_history_usage(&mut resp.result, &usage_totals);
+                let usage =
+                    app.record_turn_usage(model_rate, tool_input_tokens, tool_output_tokens);
+                app.persist_state_with_log();
+                attach_widget_usage(&mut resp.result, &usage, &app.all_time_usage());
+                turn_usage = Some(usage);
+            }
             attach_catdesk_instruction_actions(
                 &mut resp.result,
                 ngrok_url.as_deref(),
@@ -4840,6 +4960,7 @@ async fn post_mcp_inner(
             dashboard_session,
             events: vec![request_flow_event.clone()],
             direction: FlowDirection::Backward,
+            turn_usage,
         });
     }
     if let Some(ref resp_json) = response_json {

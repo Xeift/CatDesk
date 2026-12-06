@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::token_pricing::{self, ModelRate};
+
 struct Family {
     id: &'static str,
     name: &'static str,
@@ -87,6 +89,13 @@ impl InstructionReport {
             variant: variant.to_owned(),
             environment,
         }
+    }
+
+    pub(crate) fn model_rate(&self) -> Option<ModelRate> {
+        if self.variant == UNKNOWN {
+            return None;
+        }
+        token_pricing::rate_for_model(&format!("{}-{}", self.model_id, self.variant))
     }
 
     pub(crate) fn model_name(&self) -> String {
@@ -378,6 +387,32 @@ mod tests {
         ] {
             assert!(parse(Some(&arguments)).is_err(), "{arguments}");
         }
+    }
+
+    #[test]
+    fn only_resolved_models_receive_a_rate() {
+        for family in &FAMILIES {
+            for &variant in family.variants {
+                let report = report(family.id, variant, "work");
+                assert_eq!(
+                    report.model_rate().map(|rate| rate.model_id),
+                    Some(format!("{}-{variant}", family.id).as_str())
+                );
+            }
+        }
+        assert_eq!(
+            report("gpt-6.2", UNKNOWN, "chat")
+                .model_rate()
+                .map(|rate| rate.model_id),
+            Some("gpt-6.2-sol")
+        );
+        assert!(report("gpt-6.2", UNKNOWN, "work").model_rate().is_none());
+        assert!(report("gpt-6", UNKNOWN, "dot").model_rate().is_none());
+        assert!(
+            report("vendor/model", UNKNOWN, "dot")
+                .model_rate()
+                .is_none()
+        );
     }
 
     #[test]

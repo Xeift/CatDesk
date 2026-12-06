@@ -28,7 +28,7 @@ const SERVER_VERSION: &str = "4.0.0";
 pub(crate) const MODERN_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
 const UI_TEMPLATE_URI: &str = "ui://widget/catdesk-dashboard.html";
-const WIDGET_RESOURCE_REVISION: u32 = 7;
+const WIDGET_RESOURCE_REVISION: u32 = 8;
 const UI_TEMPLATE_MIME_TYPE: &str = "text/html;profile=mcp-app";
 pub(crate) const WIDGET_PAYLOAD_META_KEY: &str = "catdesk/widgetPayload";
 const CATDESK_WIDGET_HTML: &str = include_str!("widget/catdesk_dashboard.html");
@@ -2682,16 +2682,44 @@ fn widget_payload_meta_mut(result: &mut Value) -> Option<&mut Map<String, Value>
         .as_object_mut()
 }
 
+pub(crate) fn widget_token_usage(
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    estimate: crate::token_pricing::UsageEstimate,
+) -> Value {
+    json!({
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": total_tokens,
+        "estimatedUsd": estimate.usd,
+        "unpricedTokens": estimate.unpriced_tokens,
+    })
+}
+
 fn attach_turn_token_usage(result: &mut Value, usage: &TokenUsage) {
+    use crate::token_pricing::UsageEstimate;
     if let Some(widget_payload) = widget_payload_meta_mut(result) {
+        // The worker replaces these estimates after it attributes the call.
+        // A Router rejection still has token counts but no verified price.
         widget_payload.insert(
             "turnTokenUsage".to_string(),
-            json!({
-                "inputTokens": usage.tool_input_tokens,
-                "outputTokens": usage.tool_output_tokens,
-                "totalTokens": usage.total_tokens,
-            }),
+            widget_token_usage(
+                usage.tool_input_tokens,
+                usage.tool_output_tokens,
+                usage.total_tokens,
+                UsageEstimate::from_tool_tokens(
+                    None,
+                    usage.tool_input_tokens,
+                    usage.tool_output_tokens,
+                ),
+            ),
         );
+        widget_payload.insert(
+            "historyTurnTokenUsage".to_string(),
+            widget_token_usage(0, 0, 0, UsageEstimate::default()),
+        );
+        widget_payload.insert("historyToolCallCount".to_string(), json!(0));
     }
 }
 
@@ -7366,7 +7394,7 @@ hello world"
     #[test]
     fn widget_resource_uri_includes_revision_for_cache_busting() {
         let uri = current_widget_resource_uri_for_tool("catdesk_instruction");
-        assert!(uri.contains("widgetRevision=7"));
+        assert!(uri.contains("widgetRevision=8"));
         assert!(uri.contains("toolName=catdesk_instruction"));
     }
 

@@ -3245,10 +3245,16 @@
           var inputTokens = readNonNegativeInteger(entry.inputTokens);
           var outputTokens = readNonNegativeInteger(entry.outputTokens);
           var totalTokens = readNonNegativeInteger(entry.totalTokens);
+          var estimatedUsd = entry.estimatedUsd;
+          var unpricedTokens = readNonNegativeInteger(entry.unpricedTokens);
           if (
             inputTokens === null ||
             outputTokens === null ||
-            totalTokens === null
+            totalTokens === null ||
+            !Number.isFinite(estimatedUsd) ||
+            estimatedUsd < 0 ||
+            unpricedTokens === null ||
+            unpricedTokens > totalTokens
           ) {
             return null;
           }
@@ -3256,6 +3262,8 @@
             inputTokens: inputTokens,
             outputTokens: outputTokens,
             totalTokens: totalTokens,
+            estimatedUsd: estimatedUsd,
+            unpricedTokens: unpricedTokens,
           };
         }
 
@@ -6921,21 +6929,19 @@
           }
         }
 
-        var GPT_5_6_AND_EARLIER_INPUT_USD_PER_1M = 5.0;
-        var GPT_5_6_AND_EARLIER_OUTPUT_USD_PER_1M = 30.0;
         var PRICE_ANIMATION_DECIMALS = 6;
 
-        function estimateGpt56AndEarlierUsageCostUsd(usage) {
-          if (!usage) return 0;
-          var input = Number(usage.inputTokens);
-          var output = Number(usage.outputTokens);
-          if (!Number.isFinite(input) || input < 0) input = 0;
-          if (!Number.isFinite(output) || output < 0) output = 0;
-          return (
-            (input * GPT_5_6_AND_EARLIER_OUTPUT_USD_PER_1M +
-              output * GPT_5_6_AND_EARLIER_INPUT_USD_PER_1M) /
-            1000000
-          );
+        function formatUsageEstimate(usage, animate) {
+          if (
+            usage.unpricedTokens > 0 &&
+            usage.unpricedTokens === usage.totalTokens
+          ) {
+            return "Unpriced";
+          }
+          var amount = animate
+            ? formatUsdAnimated(usage.estimatedUsd)
+            : formatUsdCompact(usage.estimatedUsd);
+          return usage.unpricedTokens > 0 ? amount + " + unpriced" : amount;
         }
 
         function formatUsdAnimated(usd) {
@@ -7052,7 +7058,7 @@
           options = options || {};
           var faceClass = options.faceClass ? " " + options.faceClass : "";
           var animate = !!options.animate;
-          var estimatedUsd = estimateGpt56AndEarlierUsageCostUsd(usage);
+          var animatePrice = animate && usage.unpricedTokens === 0;
           var callsHtml =
             callCount > 0
               ? '<div class="token-line"><span class="token-key">' +
@@ -7061,9 +7067,7 @@
                 esc(formatTokenCompact(callCount)) +
                 "</span></div>"
               : "";
-          var priceText = animate
-            ? formatUsdAnimated(estimatedUsd)
-            : formatUsdCompact(estimatedUsd);
+          var priceText = formatUsageEstimate(usage, animatePrice);
           var labelHtml = label
             ? '<div class="token-face-label">' + esc(label) + "</div>"
             : "";
@@ -7087,7 +7091,7 @@
               formatTokenCompact(usage.totalTokens),
               animate,
             ) +
-            renderTokenLine("price", priceText, animate) +
+            renderTokenLine("price", priceText, animatePrice) +
             callsHtml +
             "</div>"
           );
@@ -7101,17 +7105,10 @@
           var sideClass =
             "token-side" +
             (tokenStatsLayout === "bottom" ? " token-side-footer" : "");
-          var usage = current.turnTokenUsage || {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-          };
+          var usage = current.turnTokenUsage;
+          var historyUsage = current.historyTurnTokenUsage;
+          if (!usage || !historyUsage) return "";
           var callCount = Number(current.toolCallCount);
-          var historyUsage = current.historyTurnTokenUsage || {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-          };
           var historyCallCount = Number(current.historyToolCallCount);
           var currentLabel = "This tool call";
           if (!Number.isFinite(callCount) || callCount < 0) callCount = 0;
@@ -7191,12 +7188,8 @@
         }
 
         function tokenAnimationSignature(current) {
-          if (!current) return "";
-          var usage = current.turnTokenUsage || {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-          };
+          if (!current || !current.turnTokenUsage) return "";
+          var usage = current.turnTokenUsage;
           var changedFilesSignature = current.changedFiles
             .map(function (file) {
               return [file.path, file.status, file.added, file.removed].join(
@@ -7218,18 +7211,16 @@
             usage.inputTokens,
             usage.outputTokens,
             usage.totalTokens,
+            usage.estimatedUsd,
+            usage.unpricedTokens,
             current.toolCallCount,
             changedFilesSignature,
           ].join("\u0001");
         }
 
         function shouldAnimateLiveTokenFace(current) {
-          if (!current) return false;
-          var usage = current.turnTokenUsage || {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-          };
+          if (!current || !current.turnTokenUsage) return false;
+          var usage = current.turnTokenUsage;
           return (
             usage.inputTokens > 0 ||
             usage.outputTokens > 0 ||
@@ -7295,11 +7286,7 @@
           var liveFace = root.querySelector(".token-face-live");
           if (!liveFace) return;
 
-          var usage = current.turnTokenUsage || {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-          };
+          var usage = current.turnTokenUsage;
           var lines = {
             input: liveFace.querySelector(
               '.token-line[data-token-kind="input"]',
@@ -7318,13 +7305,13 @@
             input: formatTokenCompact(usage.inputTokens),
             output: formatTokenCompact(usage.outputTokens),
             total: formatTokenCompact(usage.totalTokens),
-            price: formatUsdCompact(estimateGpt56AndEarlierUsageCostUsd(usage)),
+            price: formatUsageEstimate(usage, false),
           };
           var animatedText = {
             input: finalText.input,
             output: finalText.output,
             total: finalText.total,
-            price: formatUsdAnimated(estimateGpt56AndEarlierUsageCostUsd(usage)),
+            price: formatUsageEstimate(usage, true),
           };
           var locked = {
             input: false,
