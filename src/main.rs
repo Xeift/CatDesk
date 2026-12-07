@@ -1657,8 +1657,18 @@ fn macos_terminal_profile_enabled() -> std::io::Result<bool> {
     Ok(enabled)
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(workspace_tools::SEARCH_WORKER_ARG))
+    {
+        return workspace_tools::run_search_worker().map_err(Into::into);
+    }
+
+    run_catdesk()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
     // rustls 0.23 refuses to pick a process-level CryptoProvider when more than
     // one provider feature is enabled, and panics on first use. Both end up
     // enabled here through feature unification: ngrok requires aws-lc-rs, while

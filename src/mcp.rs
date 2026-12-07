@@ -1280,7 +1280,7 @@ async fn handle_tools_call_with_show_detail_mode(
             } else {
                 match tool_name.as_str() {
                     "read" => handle_read_files(req, workspace_root),
-                    "search" => handle_search_text(req, workspace_root),
+                    "search" => handle_search_text(req, workspace_root, tool_mode).await,
                     "create_handoff" if handoff_enabled => {
                         handle_create_handoff(req, workspace_root)
                     }
@@ -3881,7 +3881,11 @@ fn handle_edit_file(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcRespon
     }
 }
 
-fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResponse {
+async fn handle_search_text(
+    req: &JsonRpcRequest,
+    workspace_root: &str,
+    tool_mode: ToolMode,
+) -> JsonRpcResponse {
     let arguments = tool_arguments(req);
     let pattern = match required_string_argument(&arguments, "pattern") {
         Ok(value) => value,
@@ -3934,9 +3938,9 @@ fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
     match workspace_tools::search_text(
         workspace_root,
         workspace_tools::SearchTextOptions {
-            pattern,
-            path,
-            glob,
+            pattern: pattern.to_owned(),
+            path: path.map(str::to_owned),
+            glob: glob.map(str::to_owned),
             fixed_strings,
             case_insensitive,
             context,
@@ -3947,7 +3951,9 @@ fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
             include_hidden,
             no_ignore,
         },
-    ) {
+    )
+    .await
+    {
         Ok(output) => tool_success_response_with_structured(
             req,
             output.render_text(),
@@ -3963,8 +3969,20 @@ fn handle_search_text(req: &JsonRpcRequest, workspace_root: &str) -> JsonRpcResp
                 "searchResults": output.results,
             }),
         ),
-        Err(e) => tool_error_response(req, e),
+        Err(workspace_tools::SearchTextError::TimedOut) => search_timeout_response(req, tool_mode),
+        Err(workspace_tools::SearchTextError::Failed(message)) => tool_error_response(req, message),
     }
+}
+
+fn search_timeout_response(req: &JsonRpcRequest, tool_mode: ToolMode) -> JsonRpcResponse {
+    let mut message = format!(
+        "Search timed out after {} seconds. Narrow path or add a more specific glob and retry.",
+        workspace_tools::SEARCH_TIMEOUT.as_secs()
+    );
+    if tool_mode.run_command_enabled() {
+        message.push_str(" For a long-running search, use start_command, then poll_command.");
+    }
+    tool_error_response(req, message)
 }
 
 fn required_string_argument<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -5492,6 +5510,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn search_timeout_reports_an_error_with_mode_appropriate_guidance() {
+        let req = tool_call_request("search", json!({ "pattern": "needle" }));
+        for (tool_mode, has_command_access) in
+            [(ToolMode::ReadOnly, false), (ToolMode::MultiTools, true)]
+        {
+            let response = search_timeout_response(&req, tool_mode);
+            let result = response.result.as_ref().expect("missing timeout result");
+            let message = result_text(&response);
+            assert_eq!(result.get("isError").and_then(Value::as_bool), Some(true));
+            assert_eq!(content_text(&response), message);
+            assert!(message.starts_with("Search timed out after 5 seconds."));
+            assert!(message.contains("Narrow path or add a more specific glob"));
+            assert_eq!(message.contains("start_command"), has_command_access);
+            assert_eq!(message.contains("poll_command"), has_command_access);
+            assert!(
+                result
+                    .get("structuredContent")
+                    .and_then(|structured| structured.get("matchCount"))
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

@@ -2,13 +2,16 @@ use crate::command;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command as TokioCommand;
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 
 /// Per-file cap; MAX_READ_BATCH_BYTES caps the whole batch.
 const MAX_READ_BYTES: usize = 512 * 1024;
@@ -20,6 +23,9 @@ const HARD_LIST_LIMIT: usize = 1000;
 const DEFAULT_SEARCH_LIMIT: usize = 100;
 const HARD_SEARCH_LIMIT: usize = 500;
 const HARD_SEARCH_CONTEXT_LINES: usize = 20;
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SEARCH_WORKER_ARG: &str = "--internal-search-worker";
+const SEARCH_WORKER_RESPONSE_PREFIX: &[u8] = b"search-result ";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +81,7 @@ struct ReadFileOutput {
     truncated: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchTextEntry {
     pub path: String,
@@ -84,7 +90,7 @@ pub struct SearchTextEntry {
     pub is_context: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchTextOutput {
     pub pattern: String,
@@ -128,10 +134,11 @@ impl SearchTextOutput {
     }
 }
 
-pub struct SearchTextOptions<'a> {
-    pub pattern: &'a str,
-    pub path: Option<&'a str>,
-    pub glob: Option<&'a str>,
+#[derive(Deserialize, Serialize)]
+pub struct SearchTextOptions {
+    pub pattern: String,
+    pub path: Option<String>,
+    pub glob: Option<String>,
     pub fixed_strings: bool,
     pub case_insensitive: bool,
     pub context: Option<usize>,
@@ -155,6 +162,18 @@ struct ResolvedSearchTextOptions<'a> {
     max_matches_per_file: Option<usize>,
     include_hidden: bool,
     no_ignore: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum SearchTextError {
+    Failed(String),
+    TimedOut,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SearchWorkerRequest {
+    workspace_root: String,
+    options: SearchTextOptions,
 }
 
 enum SearchBackendError {
@@ -649,16 +668,143 @@ pub fn list_files_filtered(
     })
 }
 
-pub fn search_text(
+pub(crate) async fn search_text(
     workspace_root: &str,
-    options: SearchTextOptions<'_>,
+    options: SearchTextOptions,
+) -> Result<SearchTextOutput, SearchTextError> {
+    let deadline = Instant::now() + SEARCH_TIMEOUT;
+    let command =
+        search_worker_command().map_err(|error| SearchTextError::Failed(error.to_string()))?;
+    let request = SearchWorkerRequest {
+        workspace_root: workspace_root.to_owned(),
+        options,
+    };
+    run_search_with_deadline(command, request, deadline).await
+}
+
+fn search_worker_command() -> io::Result<TokioCommand> {
+    let mut command = TokioCommand::new(std::env::current_exe()?);
+    #[cfg(not(test))]
+    command.arg(SEARCH_WORKER_ARG);
+    #[cfg(test)]
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "workspace_tools::tests::search_worker_subprocess_entry",
+            "--nocapture",
+        ])
+        .env("CATDESK_TEST_SEARCH_WORKER", "1");
+    Ok(command)
+}
+
+async fn stop_search_worker(process: &mut crate::process_runner::SpawnedProcess) {
+    process.terminate_tree().await;
+    // An uninterruptible filesystem call can delay process exit even after a
+    // kill is sent. Do not make the request wait indefinitely to reap it.
+    let _ = timeout(Duration::from_millis(100), process.wait()).await;
+}
+
+async fn run_search_with_deadline(
+    command: TokioCommand,
+    request: SearchWorkerRequest,
+    deadline: Instant,
+) -> Result<SearchTextOutput, SearchTextError> {
+    let request =
+        serde_json::to_vec(&request).map_err(|error| SearchTextError::Failed(error.to_string()))?;
+    if Instant::now() >= deadline {
+        return Err(SearchTextError::TimedOut);
+    }
+    let mut process = crate::process_runner::spawn_command_with_input(command)
+        .map_err(|error| SearchTextError::Failed(format!("Could not start search: {error}")))?;
+    let mut stdin = process
+        .take_stdin()
+        .ok_or_else(|| SearchTextError::Failed("Could not open search input".into()))?;
+    let mut stdout = process
+        .take_stdout()
+        .ok_or_else(|| SearchTextError::Failed("Could not open search output".into()))?;
+    let mut stderr = process
+        .take_stderr()
+        .ok_or_else(|| SearchTextError::Failed("Could not open search diagnostics".into()))?;
+    let mut response = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    // Keep ownership outside the timed future so a timeout can stop the worker
+    // and any rg or grep process it launched. Read both pipes concurrently.
+    let status = match timeout_at(deadline, async {
+        let (_, _, _, status) = tokio::try_join!(
+            async move {
+                stdin.write_all(&request).await?;
+                drop(stdin);
+                Ok(())
+            },
+            stdout.read_to_end(&mut response),
+            stderr.read_to_end(&mut diagnostics),
+            process.wait(),
+        )?;
+        Ok::<_, io::Error>(status)
+    })
+    .await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            stop_search_worker(&mut process).await;
+            return Err(SearchTextError::Failed(format!(
+                "Search worker failed: {error}"
+            )));
+        }
+        Err(_) => {
+            stop_search_worker(&mut process).await;
+            return Err(SearchTextError::TimedOut);
+        }
+    };
+    process.disarm().await;
+    if !status.success() {
+        let diagnostic = String::from_utf8_lossy(&diagnostics);
+        return Err(SearchTextError::Failed(if diagnostic.trim().is_empty() {
+            format!("Search worker exited with {status}")
+        } else {
+            diagnostic.trim().to_string()
+        }));
+    }
+    let response = response
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(SEARCH_WORKER_RESPONSE_PREFIX))
+        .ok_or_else(|| SearchTextError::Failed("Missing search worker response".into()))?;
+    let output =
+        serde_json::from_slice::<Result<SearchTextOutput, String>>(response).map_err(|error| {
+            SearchTextError::Failed(format!("Invalid search worker response: {error}"))
+        })?;
+    if Instant::now() >= deadline {
+        return Err(SearchTextError::TimedOut);
+    }
+    output.map_err(SearchTextError::Failed)
+}
+
+pub(crate) fn run_search_worker() -> io::Result<()> {
+    use std::io::Write;
+
+    let request: SearchWorkerRequest =
+        serde_json::from_reader(io::stdin().lock()).map_err(io::Error::other)?;
+    let result = execute_search(&request.workspace_root, request.options);
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(b"\n")?;
+    stdout.write_all(SEARCH_WORKER_RESPONSE_PREFIX)?;
+    serde_json::to_writer(&mut stdout, &result).map_err(io::Error::other)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+fn execute_search(
+    workspace_root: &str,
+    options: SearchTextOptions,
 ) -> Result<SearchTextOutput, String> {
     if options.pattern.trim().is_empty() {
         return Err("Pattern must not be empty".into());
     }
 
     let root = workspace_root_path(workspace_root)?;
-    let start = command::resolve_workspace_path(workspace_root, options.path)?;
+    let start = command::resolve_workspace_path(workspace_root, options.path.as_deref())?;
     if !start.exists() {
         return Err(format!("Path not found: {}", start.display()));
     }
@@ -678,8 +824,11 @@ pub fn search_text(
         None => (options.before.unwrap_or(0), options.after.unwrap_or(0)),
     };
     let resolved = ResolvedSearchTextOptions {
-        pattern: options.pattern,
-        glob: options.glob.filter(|value| !value.trim().is_empty()),
+        pattern: &options.pattern,
+        glob: options
+            .glob
+            .as_deref()
+            .filter(|value| !value.trim().is_empty()),
         fixed_strings: options.fixed_strings,
         case_insensitive: options.case_insensitive,
         before,
@@ -1539,6 +1688,122 @@ mod tests {
 
     fn test_workspace(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("catdesk-workspace-tools-{name}-{}", Uuid::new_v4()))
+    }
+
+    fn search_request(root: &Path, pattern: &str) -> SearchWorkerRequest {
+        SearchWorkerRequest {
+            workspace_root: root.to_string_lossy().into_owned(),
+            options: SearchTextOptions {
+                pattern: pattern.into(),
+                path: None,
+                glob: None,
+                fixed_strings: true,
+                case_insensitive: false,
+                context: None,
+                before: None,
+                after: None,
+                max_matches: None,
+                max_matches_per_file: None,
+                include_hidden: false,
+                no_ignore: false,
+            },
+        }
+    }
+
+    #[test]
+    #[ignore = "invoked only as the search worker subprocess by other tests"]
+    fn search_worker_subprocess_entry() {
+        if std::env::var_os("CATDESK_TEST_SEARCH_WORKER").as_deref() == Some("1".as_ref()) {
+            run_search_worker().expect("execute search worker");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_worker_preserves_escaped_patterns_and_completed_zero_matches() {
+        let root = test_workspace("search-worker");
+        fs::create_dir_all(&root).expect("create workspace");
+        let pattern = r#"quote="back\slash""#;
+        fs::write(
+            root.join("input.txt"),
+            format!("before\n{pattern}\nafter\n"),
+        )
+        .expect("write input");
+
+        let request = search_request(&root, pattern);
+        let output = search_text(&request.workspace_root, request.options)
+            .await
+            .expect("search escaped text");
+        assert_eq!(output.pattern, pattern);
+        assert_eq!(output.match_count, 1);
+        assert_eq!(output.results[0].text, pattern);
+
+        let request = search_request(&root, "no-hit");
+        let output = search_text(&request.workspace_root, request.options)
+            .await
+            .expect("complete a no-match search");
+        assert_eq!(output.match_count, 0);
+        assert!(!output.truncated);
+        fs::remove_dir_all(root).expect("clean up workspace");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_timeout_stops_backend_descendants_without_falling_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_workspace("search-deadline");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("create fake search binaries");
+        let started = root.join("rg-started");
+        let late = root.join("rg-finished-late");
+        let fallback = root.join("grep-called");
+        let rg = bin.join("rg");
+        let grep = bin.join("grep");
+        fs::write(
+            &rg,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+printf started >"$CATDESK_TEST_RG_STARTED"
+(/bin/sleep 2; printf late >"$CATDESK_TEST_RG_LATE") &
+wait
+"#,
+        )
+        .expect("write fake ripgrep");
+        fs::write(
+            &grep,
+            "#!/bin/sh\nprintf fallback >\"$CATDESK_TEST_GREP_CALLED\"\n",
+        )
+        .expect("write fake grep");
+        for file in [&rg, &grep] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700))
+                .expect("make fake program executable");
+        }
+
+        let mut command = search_worker_command().expect("create worker command");
+        command
+            .env("PATH", &bin)
+            .env("CATDESK_TEST_RG_STARTED", &started)
+            .env("CATDESK_TEST_RG_LATE", &late)
+            .env("CATDESK_TEST_GREP_CALLED", &fallback);
+        let output = run_search_with_deadline(
+            command,
+            search_request(&root, "no-hit"),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        let started = started.is_file();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        let left_background_work = late.exists();
+        let fell_back = fallback.exists();
+        fs::remove_dir_all(root).expect("clean up workspace");
+
+        assert!(started, "the timeout must cover a running backend");
+        assert!(matches!(output, Err(SearchTextError::TimedOut)));
+        assert!(
+            !left_background_work,
+            "ripgrep descendant survived the timeout"
+        );
+        assert!(!fell_back, "a timeout must not start another backend");
     }
 
     #[test]

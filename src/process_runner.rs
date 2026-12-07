@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::time::{Duration, timeout};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -21,7 +21,7 @@ pub struct ProcessRunResult {
     pub stderr_truncated: bool,
 }
 
-/// A spawned shell process owned by CatDesk.
+/// A spawned process owned by CatDesk.
 ///
 /// Dropping this value is intentionally destructive: if the command is still
 /// alive, CatDesk terminates the process tree. This is what keeps a cancelled
@@ -35,6 +35,10 @@ pub struct SpawnedProcess {
 }
 
 impl SpawnedProcess {
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
     }
@@ -317,8 +321,8 @@ fn terminate_process_tree(pid: u32) {
         Ok(value) => value,
         Err(_) => return,
     };
-    // The shell is placed in its own process group at spawn time. A negative
-    // PID targets the complete process group, including compiler descendants.
+    // The root is placed in its own process group at spawn time. A negative
+    // PID targets the complete process group, including descendants.
     unsafe {
         let _ = libc::kill(-pgid, libc::SIGKILL);
     }
@@ -399,10 +403,20 @@ fn spawn_prepared_shell_command(
     cwd: &Path,
 ) -> io::Result<SpawnedProcess> {
     let mut shell = prepared.command;
-    let mut cleanup_dir = prepared.cleanup_dir;
-    shell
-        .current_dir(cwd)
-        .stdin(Stdio::null())
+    shell.current_dir(cwd).stdin(Stdio::null());
+    spawn_owned_command(shell, prepared.cleanup_dir)
+}
+
+pub(crate) fn spawn_command_with_input(mut command: Command) -> io::Result<SpawnedProcess> {
+    command.stdin(Stdio::piped());
+    spawn_owned_command(command, None)
+}
+
+fn spawn_owned_command(
+    mut command: Command,
+    mut cleanup_dir: Option<PathBuf>,
+) -> io::Result<SpawnedProcess> {
+    command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -410,17 +424,17 @@ fn spawn_prepared_shell_command(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        shell.as_std_mut().process_group(0);
+        command.as_std_mut().process_group(0);
     }
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-        shell.as_std_mut().creation_flags(CREATE_SUSPENDED);
+        command.as_std_mut().creation_flags(CREATE_SUSPENDED);
     }
 
-    let mut child = match shell.spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             if let Some(path) = cleanup_dir.take() {
