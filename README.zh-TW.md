@@ -185,6 +185,20 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   </tr>
 </table>
 
+# Headless 啟動
+
+先用互動模式設定好隧道和 ChatGPT 連接器。之後從 Workspace 目錄執行，或用 `WORKSPACE_ROOT` 指定目錄：
+
+```sh
+catdesk --headless --mode computer --access read-write
+```
+
+Headless 啟動不開 TUI，也不會跳出選單。每次都要指定 `--mode`（`computer`、`browser` 或 `both`）與 `--access`（`read-write` 或 `read-only`），CatDesk 不會猜測或儲存這兩個選項。Headless 瀏覽器控制支援 Linux 和 macOS。先在互動模式選好瀏覽器，再讓該瀏覽器開啟本機遠端除錯連接埠。Headless CatDesk 不會替你開瀏覽器。
+
+可以交給自己的啟動器或服務管理工具。在 Windows，可用[工作排程器](https://learn.microsoft.com/en-us/windows/win32/taskschd/execaction)直接執行 `catdesk.exe`、帶入同樣參數，並把「開始位置」設為 Workspace。CatDesk 不會安裝服務或變更 Windows 開機設定。在終端機前景執行時可按 Ctrl+C 關閉；Unix 也可以送出 SIGTERM。
+
+要讓新 ChatGPT 對話自動綁定，請只啟動一個 Workspace。有多個 Worker 時，新對話仍需要在其中一個 CatDesk TUI 選工作區。
+
 # 調整主畫面版面
 
 在執行中的主畫面按 `l`，就能調整 **狀態**、**Router**、**紀錄**，以及畫面上的 **Binagotchy**。進入編輯時會保留目前的版面。把面板標題拖到另一個面板中央可以互換，拖到邊緣可以排到那一側；拖分隔線則能調整兩邊的大小，預設版面的 Status 和 Binagotchy 之間也可以左右拖。點標題旁的 `[×]` 可隱藏面板，按 `a` 可以加回。

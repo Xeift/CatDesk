@@ -185,6 +185,20 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   </tr>
 </table>
 
+# Headless startup
+
+Set up the tunnel and ChatGPT connector in the interactive CatDesk once. Then run from your workspace, or set `WORKSPACE_ROOT`:
+
+```sh
+catdesk --headless --mode computer --access read-write
+```
+
+Headless mode runs without a TUI or prompts. Specify both `--mode` (`computer`, `browser`, or `both`) and `--access` (`read-write` or `read-only`) each time. No choice is inferred or saved. Headless browser control is available on Linux and macOS. Select a browser in interactive CatDesk first and start that browser with a local remote debugging port before launching headless CatDesk; it does not open a browser for you.
+
+Keep the process running through your own launcher or service manager. On Windows, a [Task Scheduler action](https://learn.microsoft.com/en-us/windows/win32/taskschd/execaction) can run `catdesk.exe` directly with the same arguments and the workspace as its **Start in** directory. CatDesk does not install a service or change Windows startup settings. Stop a foreground run with Ctrl+C; on Unix you can also send SIGTERM.
+
+Use one running Workspace for unattended binding of new ChatGPT conversations. With multiple Workers, a new conversation still needs a workspace selection in an interactive CatDesk TUI.
+
 # Dashboard layout
 
 Press `l` on the running dashboard to edit **Status**, **Router**, **Logs**, and **Binagotchy** (when visible) without changing their current positions. Drag a title to the center of another panel to swap them, or to one of its edges to dock there. Drag a divider to resize the adjacent panels, including the divider between Status and Binagotchy in the default layout. Click `[×]` by a panel title to hide it, or press `a` to add a hidden panel back.

@@ -12,6 +12,19 @@ const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: "inherit",
 });
 
+const signalHandlers = new Map();
+if (process.platform !== "win32" && process.argv[2] === "--headless") {
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    const handler = () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill(signal);
+      }
+    };
+    signalHandlers.set(signal, handler);
+    process.on(signal, handler);
+  }
+}
+
 child.on("error", (error) => {
   console.error(`CatDesk failed to start: ${error.message}`);
   console.error("Reinstall CatDesk after the matching GitHub Release binary is available.");
@@ -19,6 +32,9 @@ child.on("error", (error) => {
 });
 
 child.on("exit", (code, signal) => {
+  for (const [name, handler] of signalHandlers) {
+    process.removeListener(name, handler);
+  }
   if (signal) {
     process.kill(process.pid, signal);
     return;

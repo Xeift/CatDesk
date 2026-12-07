@@ -8,7 +8,9 @@ mod dashboard_layout;
 mod devtools;
 mod file_lock;
 mod handoff;
+mod headless;
 mod instruction_model;
+mod launch_args;
 #[cfg(target_os = "linux")]
 mod linux_sandbox;
 mod macos_terminal;
@@ -1665,11 +1667,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return workspace_tools::run_search_worker().map_err(Into::into);
     }
 
-    run_catdesk()
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let launch = match launch_args::parse(&args) {
+        Ok(launch_args::Launch::Help) => {
+            println!("{}", launch_args::USAGE);
+            return Ok(());
+        }
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("{error}\n\n{}", launch_args::USAGE);
+            std::process::exit(2);
+        }
+    };
+    let result = run_catdesk(launch);
+    if matches!(launch, launch_args::Launch::Headless { .. })
+        && let Err(error) = &result
+    {
+        eprintln!("CatDesk: {error}");
+        std::process::exit(1);
+    }
+    result
 }
 
 #[tokio::main]
-async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_catdesk(launch: launch_args::Launch) -> Result<(), Box<dyn std::error::Error>> {
     // rustls 0.23 refuses to pick a process-level CryptoProvider when more than
     // one provider feature is enabled, and panics on first use. Both end up
     // enabled here through feature unification: ngrok requires aws-lc-rs, while
@@ -1680,7 +1704,7 @@ async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
     // An error means a provider was already installed, which is equally fine.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    if std::env::args().any(|arg| arg == "--background-router") {
+    if launch == launch_args::Launch::BackgroundRouter {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic| {
             let pid = std::process::id();
@@ -1698,6 +1722,10 @@ async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
             record_router_event("router-error", format!("pid={pid} error={detail}")).await;
         }
         return result;
+    }
+
+    if let launch_args::Launch::Headless { mode, access } = launch {
+        return headless::run(mode, access).await.map_err(Into::into);
     }
 
     let terminal_profile_enabled = macos_terminal_profile_enabled()?;
@@ -1721,10 +1749,7 @@ async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_port = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok());
-    let workspace_root = match std::env::var("WORKSPACE_ROOT") {
-        Ok(path) => path,
-        Err(_) => std::env::current_dir()?.to_string_lossy().into_owned(),
-    };
+    let workspace_root = workspace_root_from_env()?;
 
     let app = AppState::new(
         explicit_port.unwrap_or(workspace_router::ROUTER_PORT),
@@ -1780,6 +1805,21 @@ async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
     stdout().execute(LeaveAlternateScreen)?;
 
     // Cleanup after the TUI is gone so quit never appears frozen on screen.
+    stop_workspace_services(&state).await;
+    result
+}
+
+fn workspace_root_from_env() -> std::io::Result<String> {
+    match std::env::var("WORKSPACE_ROOT") {
+        Ok(path) => Ok(path),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(std::env::current_dir()?.to_string_lossy().into_owned())
+        }
+        Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+    }
+}
+
+async fn stop_workspace_services(state: &SharedState) {
     let command_jobs = { state.lock().await.command_jobs.clone() };
     command_jobs.cancel_all().await;
     let (registered_workspace, registered_port) = {
@@ -1815,8 +1855,6 @@ async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
         }
         app.router_client_guard.take();
     }
-
-    result
 }
 
 async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<()> {
@@ -2021,12 +2059,15 @@ fn launch_background_router() -> std::io::Result<(
     tokio::task::JoinHandle<std::io::Result<std::process::ExitStatus>>,
 )> {
     let executable = std::env::current_exe()?;
-    let mut child = tokio::process::Command::new(executable)
+    let mut command = tokio::process::Command::new(executable);
+    command
         .arg("--background-router")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut child = command.spawn()?;
     let pid = child
         .id()
         .ok_or_else(|| std::io::Error::other("Router process did not expose a PID"))?;
@@ -2355,7 +2396,8 @@ async fn run_app(
 
     // Start services
     let (ui_event_tx, mut ui_event_rx) = unbounded_channel();
-    let devtools_bridge = start_services(state.clone(), ui_event_tx).await;
+    let devtools_bridge =
+        start_services(state.clone(), ui_event_tx, BrowserStartup::LaunchIfNeeded).await;
 
     run_chatgpt_connector_refresh_notice(terminal, state.clone(), &mut ui_event_rx).await?;
 
@@ -8575,9 +8617,16 @@ async fn ensure_selected_browser_remote_debugging(
 
 // ── Start services ──────────────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserStartup {
+    LaunchIfNeeded,
+    AttachOnly,
+}
+
 async fn start_services(
     state: SharedState,
     ui_events: UnboundedSender<ServerUiEvent>,
+    browser_startup: BrowserStartup,
 ) -> Option<Arc<Mutex<DevtoolsBridge>>> {
     let (port, mode, mut detected_browsers, mut selected_browser) = {
         let app = state.lock().await;
@@ -8592,7 +8641,7 @@ async fn start_services(
     if mode.browser_enabled() && detected_browsers.is_empty() {
         detected_browsers = browser::detect_browsers();
     }
-    if mode.browser_enabled() {
+    if mode.browser_enabled() && browser_startup == BrowserStartup::LaunchIfNeeded {
         selected_browser =
             ensure_selected_browser_remote_debugging(state.clone(), selected_browser).await;
         detected_browsers = browser::detect_browsers();
@@ -8714,6 +8763,13 @@ async fn start_services(
         None
     };
 
+    if mode.browser_enabled()
+        && browser_startup == BrowserStartup::AttachOnly
+        && devtools_bridge.is_none()
+    {
+        return None;
+    }
+
     let (mcp_path, command_jobs) = {
         let app = state.lock().await;
         (app.mcp_path(), app.command_jobs.clone())
@@ -8773,8 +8829,11 @@ async fn start_services(
         }
     }
 
-    if !workspace_worker && let Err(e) = ngrok::start(state.clone()).await {
-        state.lock().await.log("ERROR", format!("ngrok: {e}"));
+    if !workspace_worker && let Err(error) = ngrok::start(state.clone()).await {
+        let mut app = state.lock().await;
+        app.log("ERROR", format!("ngrok: {error}"));
+        app.tunnel_status = Some(TunnelStatus::Stopped);
+        app.tunnel_error = Some(error);
     }
 
     devtools_bridge

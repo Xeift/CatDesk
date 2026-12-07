@@ -519,27 +519,40 @@ fn reserve_worker_port_at_for(path: &Path, workspace_root: &str, pid: u32) -> io
 }
 
 pub fn unregister_workspace(workspace_root: &str, port: u16) -> io::Result<()> {
-    let path = registry_path()?;
-    let _lock = acquire_registry_lock(&path)?;
-    let mut registry = load_registry(&path)?;
+    unregister_workspace_at_for(&registry_path()?, workspace_root, port, std::process::id())
+}
+
+fn unregister_workspace_at_for(
+    path: &Path,
+    workspace_root: &str,
+    port: u16,
+    pid: u32,
+) -> io::Result<()> {
+    let _lock = acquire_registry_lock(path)?;
+    let mut registry = load_registry(path)?;
     let workspace =
         canonical_workspace(workspace_root).unwrap_or_else(|_| workspace_root.to_string());
 
-    registry
-        .workspaces
-        .retain(|entry| !(entry.workspace == workspace && entry.port == port));
-    registry
-        .session_bindings
-        .retain(|_, binding| binding.workspace != workspace);
-    for pending in &mut registry.pending_sessions {
-        pending
-            .workspaces
-            .retain(|candidate| candidate != &workspace);
+    registry.worker_port_reservations.retain(|entry| {
+        !(entry.workspace == workspace && entry.port == port && entry.pid == pid)
+    });
+    // A Worker can fail after reserving a port, or shut down after being replaced.
+    // Only the registered owner may clear the active Workspace's sessions.
+    if let Some(index) = registry.workspaces.iter().position(|entry| {
+        entry.workspace == workspace && entry.port == port && entry.pid == pid
+    }) {
+        registry.workspaces.remove(index);
+        registry
+            .session_bindings
+            .retain(|_, binding| binding.workspace != workspace);
+        for pending in &mut registry.pending_sessions {
+            pending.workspaces.retain(|candidate| candidate != &workspace);
+        }
+        registry
+            .pending_sessions
+            .retain(|pending| !pending.workspaces.is_empty());
+        activate_front_pending(&mut registry);
     }
-    registry
-        .pending_sessions
-        .retain(|pending| !pending.workspaces.is_empty());
-    activate_front_pending(&mut registry);
 
     if registry.workspaces.is_empty()
         && registry.session_bindings.is_empty()
@@ -547,10 +560,10 @@ pub fn unregister_workspace(workspace_root: &str, port: u16) -> io::Result<()> {
         && registry.router_clients.is_empty()
         && registry.worker_port_reservations.is_empty()
     {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
         return Ok(());
     }
-    save_registry(&path, &registry)
+    save_registry(path, &registry)
 }
 
 pub fn register_router_client(workspace_root: &str) -> io::Result<RouterClientGuard> {
@@ -1775,6 +1788,41 @@ mod tests {
         assert!(!expired_path.exists());
 
         let _ = fs::remove_file(fresh_path);
+    }
+
+    #[test]
+    fn unregister_releases_its_port_without_clearing_a_different_workers_binding() {
+        let path = test_registry_path("worker-ownership");
+        let workspace = "/tmp/catdesk-registry-test-workspace";
+        save_test_registry(
+            &path,
+            &WorkspaceRegistry {
+                workspaces: vec![WorkspaceRegistration {
+                    workspace: workspace.into(),
+                    port: 3201,
+                    pid: 42,
+                }],
+                session_bindings: BTreeMap::from([
+                    ("previous-session".into(), SessionBinding::new(workspace)),
+                ]),
+                worker_port_reservations: vec![WorkerPortReservation {
+                    workspace: workspace.into(),
+                    port: 3202,
+                    pid: 99,
+                }],
+                ..WorkspaceRegistry::default()
+            },
+        );
+
+        unregister_workspace_at_for(&path, workspace, 3202, 99).unwrap();
+        unregister_workspace_at_for(&path, workspace, 3201, 99).unwrap();
+        let registry = load_registry(&path).unwrap();
+        assert!(registry.worker_port_reservations.is_empty());
+        assert_eq!(registry.workspaces.len(), 1);
+        assert!(registry.bound_session("previous-session").is_some());
+
+        unregister_workspace_at_for(&path, workspace, 3201, 42).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
