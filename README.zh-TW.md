@@ -124,7 +124,7 @@ ChatGPT Web + CatDesk
 
    先選 `[1] 控制電腦`、`[2] 控制瀏覽器` 或 `[3] 兩者皆用`，再選 `[1] 讀寫` 或 `[2] 唯讀`。第二個畫面可按 Esc 返回。兩步都沒有預設值，也不會記住上次選擇，每次啟動都要選。`s` 開啟其他設定，不在裡面選工具權限。
 
-   第一次啟動時，請到 [ngrok dashboard](https://dashboard.ngrok.com/get-started/setup) 取得 **ngrok authtoken** 和 **static domain** 並輸入。CatDesk 會儲存設定，下次直接沿用。
+   預設使用 ngrok。請到 [ngrok 後台](https://dashboard.ngrok.com/get-started/setup) 取得 **ngrok authtoken** 和**固定網域**並輸入，CatDesk 會儲存設定，下次直接沿用。如果想用自己的網域，請先看 [Cloudflare Tunnel](#cloudflare-tunnel)。
 
 3. 等 TUI 顯示 MCP Server URL。
 
@@ -185,9 +185,19 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   </tr>
 </table>
 
+# Cloudflare Tunnel
+
+1. 先關閉其他正在執行的 CatDesk 工作區，把網域加到 Cloudflare。在執行 CatDesk 的電腦安裝 [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)，確認終端機找得到這個指令。
+2. 在 CatDesk 啟動畫面按 `s`，選**隧道服務 → Cloudflare**。如果是新 Tunnel，在 [Cloudflare 後台](https://developers.cloudflare.com/tunnel/get-started/)選 **Networking → Tunnels → Create Tunnel**。到了 **Install and Run**，把含有 token 的指令（手動執行或安裝服務的指令）貼進 CatDesk，也可以只貼 token。按 Enter 後，CatDesk 會擷取 token 並先建立暫時連線。不要執行複製的指令。
+3. 等 Cloudflare 後台偵測到連線，按 **Continue**。在 **Networking → Tunnels** 點進那條 Tunnel，從 **Routes** 頁籤選 **Add route → Published application**。**Subdomain** 建議填專用的子網域（如 `catdesk`），**Domain** 選你的網域，**Path** 留空。**Service URL** 填 `http://127.0.0.1:3200`，末尾不加 `/`，再按 **Add route**。
+4. 回 CatDesk 填 **Full hostname**，按 Enter 儲存。CatDesk 會關閉設定時的暫時連線。如果之前已經存過 token 和網域，可以留空保留原 token，直接進入網域設定。
+5. 按 Esc 回啟動畫面，照常啟動 CatDesk，不要設定 `PORT`。等畫面顯示 MCP Server URL，把完整網址填進 ChatGPT，驗證方式選 `None`。如果原本用 ngrok，請更新 Connector 的網址或新增一個。
+
+請勿分享 Tunnel token 或完整的 MCP 網址。Token 是給 `cloudflared` 用的，不是 ChatGPT 的登入憑證。此模式只支援有固定網域的 Tunnel，不支援 Quick Tunnel 或 Cloudflare Access。
+
 # 單一 connector 的多 workspace
 
-CatDesk 可以讓多個本機 workspace 共用同一個 ChatGPT connector，不需要每個專案各自建立 ngrok domain 與 connector。
+CatDesk 可以讓多個本機 workspace 共用同一個 ChatGPT connector，不需要每個專案各自建立隧道和 Connector。
 
 先在第一個專案正常啟動 CatDesk：
 
@@ -196,18 +206,18 @@ cd ~/ProjectA
 catdesk
 ```
 
-第一個指令會啟動**獨立的背景 Router 程序**，在 `3200` 連接埠管理公開 connector 與 ngrok 隧道。前景 CatDesk 本身則是工作區 Worker，使用 `3201`–`3299` 中的連接埠。接著在另一個專案再次啟動：
+第一個指令會啟動**獨立的背景 Router 程序**，在 `3200` 連接埠管理公開 Connector 和選用的隧道。前景 CatDesk 本身則是工作區 Worker，使用 `3201`–`3299` 中的連接埠。接著在另一個專案再次啟動：
 
 ```bash
 cd ~/ProjectB
 catdesk
 ```
 
-新的前景 CatDesk 同樣作為工作區 Worker，使用 `3201`–`3299` 中的可用連接埠，不再建立第二條 ngrok 隧道或 connector。
+新的前景 CatDesk 同樣作為工作區 Worker，使用 `3201`–`3299` 中的可用連接埠，不再建立第二條隧道或 Connector。
 
 CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對話識別碼；Router 的 `tools/list` 不需要 Session ID，也不查詢正在執行的 Worker；首次探索時會啟動 `chrome-devtools-mcp`，取得實際瀏覽器工具 schema，並於 Router 程序內快取成功的探索結果，連同 CatDesk 電腦工具一起公開。若探索失敗，會回傳 `DevToolsDiscoveryUnavailable`，下次呼叫 `tools/list` 時可以重新嘗試。若目前只有一個 live workspace，新 Session 會直接綁定該 Workspace，而且同一個 Workspace 可以同時服務多個 Session；若同時有多個 live workspace，CatDesk 會暫停第一次工具呼叫，並在 TUI 要求使用者選擇要綁定的 Workspace。綁定後，每個 Session 都必須先成功呼叫 `catdesk_instruction`，才能使用其他工具。選到的 Worker 會回傳該 Workspace 啟用的工具名稱，Connector 的全域 `tools/list` 維持不變。重新綁定時，Session 必須重新讀取說明。後續工具呼叫會維持在選定的 Workspace，不會自動遷移 Session。如果綁定的 Worker 不支援某項工具，就由該 Worker 回傳錯誤。CatDesk 會把本機 workspace/session 對應關係存在 `~/.catdesk/workspace_id.toml`。
 
-因此 Project A 與 Project B 仍各自保有 CatDesk 原本的 workspace path guard，但只需要一個公開 connector。重新啟動某個 Workspace 裡的 CatDesk 會清除該 Workspace 原有的 Session 綁定，這些對話會在下一次工具呼叫時重新決定 Workspace。獨立的背景 Router（連接埠 `3200`）會在還有 Worker 註冊時持續運作；隧道中斷時 Worker 會嘗試恢復 Router。當其他 CatDesk 工作區仍在執行時，不能修改 MCP slug 或 ngrok domain；請先退出其他工作區，再於啟動服務前修改連接器設定。Connector 和其他全域偏好仍共用 `~/.catdesk/config.toml`。控制範圍和工具權限不會儲存；每個 Worker 維持本次啟動所選的模式。
+因此 Project A 與 Project B 仍各自保有 CatDesk 原本的 workspace path guard，但只需要一個公開 connector。重新啟動某個 Workspace 裡的 CatDesk 會清除該 Workspace 原有的 Session 綁定，這些對話會在下一次工具呼叫時重新決定 Workspace。獨立的背景 Router（連接埠 `3200`）會在還有 Worker 註冊時持續運作；Router 停止時，Worker 會嘗試重新啟動它。當其他 CatDesk 工作區仍在執行時，不能修改 MCP slug、隧道服務或網域；請先退出其他工作區，再於啟動服務前修改連接器設定。Connector 和其他全域偏好仍共用 `~/.catdesk/config.toml`。控制範圍和工具權限不會儲存；每個 Worker 維持本次啟動所選的模式。
 
 # 技術架構
 
@@ -218,7 +228,7 @@ CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對�
 | MCP protocolVersion | `2026-07-28` |
 | Server | Axum + Tokio |
 | TUI | Ratatui |
-| Tunnel | ngrok |
+| 隧道 | ngrok 或 Cloudflare Tunnel |
 | 瀏覽器控制 | chrome-devtools-mcp |
 | Widget | HTML + JavaScript |
 | 發布 | npm |
@@ -275,7 +285,7 @@ CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對�
   </tr>
 </table>
 
-可以。打開 [Advanced connector settings](https://chatgpt.com/#settings/Connectors/Advanced)，啟用 `Enforce CSP in developer mode` 就會把那顆紅色按鈕拿掉。CatDesk 會自動把目前的 ngrok domain 加進 widget 的 CSP，所以開啟 CSP enforcement 後，widget 應該還是能正常使用。
+可以。打開 [Advanced connector settings](https://chatgpt.com/#settings/Connectors/Advanced)，啟用 `Enforce CSP in developer mode` 就會把那顆紅色按鈕拿掉。CatDesk 會自動把目前的公開隧道網域加進 widget 的 CSP，所以開啟 CSP enforcement 後，widget 應該還是能正常使用。
 
 ## 明明已經連過了，為什麼還一直叫我 Connect？
 
@@ -364,7 +374,7 @@ CatDesk 會照這個順序找 `AGENTS.md`。每次呼叫 `catdesk_instruction` �
 
 | 部分         | 範例                          | 用途                           |
 | ------------ | ----------------------------- | ------------------------------ |
-| Public URL   | `https://xxxx.ngrok-free.dev` | 你的 ngrok static domain       |
+| Public URL   | `https://xxxx.ngrok-free.dev` | 你的 ngrok 或 Cloudflare 網域  |
 | Random path  | `/Ab3kL9xQ2pTm7VhC`           | 第一次啟動時隨機產生的路徑     |
 | MCP endpoint | `/mcp`                        | MCP 實際使用的 endpoint        |
 
@@ -374,7 +384,7 @@ CatDesk 會照這個順序找 `AGENTS.md`。每次呼叫 `catdesk_instruction` �
 https://xxxx.ngrok-free.dev/Ab3kL9xQ2pTm7VhC/mcp
 ```
 
-Static domain 和 random path 都會存在 `~/.catdesk/config.toml`，所以每次啟動時 MCP URL 都會維持不變。Connector 設定一次就好。
+網域和隨機路徑會儲存在 `~/.catdesk/config.toml`。只要完整網址不變，重啟 CatDesk 後就能沿用同一個 Connector。
 
 # 關於 Binagotchy
 

@@ -124,7 +124,7 @@ Feel free to fork CatDesk and make your own version!
 
    First choose `[1] Control Computer`, `[2] Control Browser`, or `[3] Both`. Then choose `[1] Read & write` or `[2] Read-only`. Press Esc on the second screen to go back. Neither choice has a default or is remembered; choose both on every launch. `s` opens Settings for other preferences, not tool permissions.
 
-   On first launch, enter your **ngrok authtoken** and **static domain** from the [ngrok dashboard](https://dashboard.ngrok.com/get-started/setup). CatDesk will save them for future launches.
+   By default, enter your **ngrok authtoken** and **static domain** from the [ngrok dashboard](https://dashboard.ngrok.com/get-started/setup). CatDesk saves them for future launches. If you prefer to use your own domain, see [Cloudflare Tunnel](#cloudflare-tunnel) before starting CatDesk.
 
 3. Wait for the TUI to show the MCP Server URL.
 
@@ -185,6 +185,16 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   </tr>
 </table>
 
+# Cloudflare Tunnel
+
+1. Quit any other CatDesk workspaces. Add your domain to Cloudflare and install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the computer running CatDesk. Make sure `cloudflared` is on `PATH`.
+2. In the CatDesk launcher, press `s` and choose **Tunnel provider → Cloudflare**. For a new tunnel, go to **Networking → Tunnels → Create Tunnel** in the [Cloudflare dashboard](https://developers.cloudflare.com/tunnel/get-started/). Under **Install and Run**, copy a command that includes the token (the manual run or service install command) and paste it into CatDesk, or paste just the token. Press Enter. CatDesk extracts the token and starts a temporary connection. Do not run the copied command.
+3. Wait for the Cloudflare dashboard to detect the connection, then click **Continue**. In **Networking → Tunnels**, open that tunnel. On its **Routes** tab, select **Add route → Published application**. Choose a dedicated **Subdomain** (such as `catdesk`) and your **Domain**. Leave **Path** blank and set **Service URL** to `http://127.0.0.1:3200` with no trailing slash. Select **Add route**.
+4. In CatDesk, enter the **Full hostname** and press Enter to save. CatDesk closes the temporary setup connection. If you already saved a token and hostname, you can keep the token and go straight to the hostname step.
+5. Press Esc to return to the launcher and start CatDesk normally, without setting `PORT`. Wait for the MCP Server URL, then use the full URL in ChatGPT with authentication set to `None`. If you previously used ngrok, update the connector or create a new one for the new URL.
+
+Keep the Tunnel token and the full MCP URL private. The token is for `cloudflared`, not ChatGPT authentication. This setup is for fixed hostnames, not Quick Tunnels or Cloudflare Access.
+
 # Multiple workspaces with one connector
 
 CatDesk can keep one public ChatGPT connector while multiple local CatDesk processes are open in different workspaces.
@@ -196,7 +206,7 @@ cd ~/ProjectA
 catdesk
 ```
 
-The first command launches a **separate background router process** on port `3200`, hosting the single public connector and ngrok tunnel. The foreground CatDesk runs as a workspace worker on a port in `3201`–`3299`. Start CatDesk again from another project:
+The first command launches a **separate background router process** on port `3200`, hosting the single public connector and its selected tunnel. The foreground CatDesk runs as a workspace worker on a port in `3201`–`3299`. Start CatDesk again from another project:
 
 ```bash
 cd ~/ProjectB
@@ -207,7 +217,7 @@ The new foreground process also runs as a workspace worker on a free local port 
 
 For `tools/call`, CatDesk requires `_meta["openai/session"]`, an anonymized conversation identifier. The router's `tools/list` exposes CatDesk computer tools and discovers browser tools directly from `chrome-devtools-mcp` on the first discovery request, without consulting live workers or requiring a session ID. It starts `chrome-devtools-mcp` to fetch the actual tool schemas and caches successful discovery for the router process; a failed discovery returns `DevToolsDiscoveryUnavailable` and can be retried by a subsequent `tools/list` request. If only one live workspace is available, a new session binds there automatically, and multiple sessions may share that workspace. If multiple live workspaces are available, CatDesk pauses the first tool call and asks the user in TUI which workspace to bind. After binding, each session must call `catdesk_instruction` successfully before it can use other tools. The selected worker returns the tool names enabled in that workspace; the connector's global `tools/list` remains unchanged. If a session is bound again, it must read the instructions for the new binding. Later tool calls stay in the selected workspace. If the bound worker does not support a requested tool, it returns an error. The router never migrates a bound session. CatDesk stores the local workspace/session mapping in `~/.catdesk/workspace_id.toml`.
 
-This means Project A and Project B can stay isolated behind their own CatDesk workspace guards while sharing one ChatGPT connector. Restarting CatDesk inside a workspace clears that workspace's existing session bindings, so those conversations resolve a workspace again on their next tool call. The separate background router on port `3200` stays alive while workers are registered, and workers attempt to restore it if its tunnel disappears. Connector identity settings (MCP slug and ngrok domain) cannot be changed while other CatDesk workspaces are active. Quit the other workspaces first, then make the change before starting services. The connector and other global preferences remain shared in `~/.catdesk/config.toml`. The control scope and tool permissions are not saved; each worker keeps the choices made at its own launch.
+This means Project A and Project B can stay isolated behind their own CatDesk workspace guards while sharing one ChatGPT connector. Restarting CatDesk inside a workspace clears that workspace's existing session bindings, so those conversations resolve a workspace again on their next tool call. The separate background router on port `3200` stays alive while workers are registered, and workers attempt to restore it if the Router stops. Connector settings (MCP slug, tunnel provider, and hostname) cannot be changed while other CatDesk workspaces are active. Quit the other workspaces first, then make the change before starting services. The connector and other global preferences remain shared in `~/.catdesk/config.toml`. The control scope and tool permissions are not saved; each worker keeps the choices made at its own launch.
 
 # Stack
 
@@ -218,7 +228,7 @@ This means Project A and Project B can stay isolated behind their own CatDesk wo
 | MCP protocolVersion | `2026-07-28` |
 | Server | Axum + Tokio |
 | TUI | Ratatui |
-| Tunnel | ngrok |
+| Tunnel | ngrok or Cloudflare Tunnel |
 | Browser control | chrome-devtools-mcp |
 | Widget | HTML + JavaScript |
 | Distribution | npm |
@@ -275,7 +285,7 @@ According to [the blog](<https://help.openai.com/en/articles/11909943-gpt-53-and
   </tr>
 </table>
 
-Yes. Open [Advanced connector settings](https://chatgpt.com/#settings/Connectors/Advanced) and turn on `Enforce CSP in developer mode`. That setting removes the red button. CatDesk automatically adds the current ngrok domain to the widget CSP, so the widget should keep working with CSP enforcement enabled.
+Yes. Open [Advanced connector settings](https://chatgpt.com/#settings/Connectors/Advanced) and turn on `Enforce CSP in developer mode`. That setting removes the red button. CatDesk automatically adds the current public tunnel domain to the widget CSP, so the widget should keep working with CSP enforcement enabled.
 
 ## Already connected. Why does it ask to connect again and again?
 
@@ -364,7 +374,7 @@ The URL is made of these parts:
 
 | Part         | Example                       | What it means                                |
 | ------------ | ----------------------------- | -------------------------------------------- |
-| Public URL   | `https://xxxx.ngrok-free.dev` | Your ngrok static domain                     |
+| Public URL   | `https://xxxx.ngrok-free.dev` | Your ngrok or Cloudflare hostname            |
 | Random path  | `/Ab3kL9xQ2pTm7VhC`           | A random path generated on first launch      |
 | MCP endpoint | `/mcp`                        | The actual MCP endpoint                      |
 
@@ -374,7 +384,7 @@ So the full URL looks like this:
 https://xxxx.ngrok-free.dev/Ab3kL9xQ2pTm7VhC/mcp
 ```
 
-Both the static domain and the random path are persisted in `~/.catdesk/config.toml`, so the full MCP URL stays the same across launches. You only need to set up the connector once.
+The selected hostname and random path are saved in `~/.catdesk/config.toml`. You can reuse the connector after restarting CatDesk as long as the full URL doesn't change.
 
 # About Binagotchy
 

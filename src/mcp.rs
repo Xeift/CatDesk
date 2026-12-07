@@ -243,7 +243,7 @@ fn server_capabilities(show_detail_mode: ShowDetailMode) -> Value {
     }
 }
 
-fn handle_server_discover(
+pub(crate) fn handle_server_discover(
     req: &JsonRpcRequest,
     show_detail_mode: ShowDetailMode,
 ) -> JsonRpcResponse {

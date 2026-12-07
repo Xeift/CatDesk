@@ -1,6 +1,7 @@
 mod binagotchy_gen;
 mod browser;
 mod change_tracking;
+mod cloudflare;
 mod command;
 mod command_jobs;
 mod devtools;
@@ -19,6 +20,7 @@ mod server;
 mod startup;
 mod state;
 mod token_pricing;
+mod tunnel;
 mod workspace_router;
 mod workspace_tools;
 
@@ -43,7 +45,7 @@ use state::{
     ToolMode, UiLanguage, UsageSummary, UsageTotals, WidgetCornerStyle, app_config_path, flow_anim_lit_count,
     load_app_config, load_macos_terminal_profile, load_ngrok_authtoken, load_ngrok_domain,
     local_now, save_macos_terminal_profile, save_ngrok_authtoken, save_ngrok_domain,
-    save_widget_corner_style, user_home_dir,
+    save_tunnel_settings, save_widget_corner_style, user_home_dir,
 };
 use std::collections::HashMap;
 use std::io::{Write, stdout};
@@ -53,6 +55,7 @@ use tokio::sync::{
     Mutex,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
+use tunnel::{TunnelProvider, TunnelStatus};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const FLOW_ROW_CELLS: usize = FLOW_ANIM_CELLS;
@@ -76,6 +79,7 @@ const FLOW_TELEMETRY_REQUEST_WIDTH: usize = 3;
 const FLOW_TELEMETRY_ELAPSED_WIDTH: usize = 6;
 const USAGE_COUNT_ANIM_DURATION: Duration = Duration::from_millis(480);
 const NGROK_SETUP_URL: &str = "https://dashboard.ngrok.com/get-started/setup";
+const CLOUDFLARE_SETUP_URL: &str = "https://dash.cloudflare.com/?to=/:account/tunnels";
 const CHATGPT_CONNECTOR_SETTINGS_URL: &str = "https://chatgpt.com/apps#settings/Connectors";
 const CHATGPT_PLUGIN_SETTINGS_URL: &str = "https://chatgpt.com/#settings/Plugins";
 
@@ -1312,8 +1316,8 @@ fn active_bootstrap_status_flow<'a>(app: &'a AppState, now_millis: u128) -> Opti
 }
 
 fn should_show_connect_guide(app: &AppState, now_millis: u128) -> bool {
-    let both_running = app.server_running && app.ngrok_running;
-    let has_url = app.ngrok_url.is_some();
+    let both_running = app.server_running && app.tunnel_is_running();
+    let has_url = app.public_url.is_some();
     let visible_flow_count = app
         .flows
         .iter()
@@ -1431,14 +1435,14 @@ fn build_animation_snapshot(app: &AppState) -> Vec<String> {
         let closing = flow.closing_started_ms.is_some();
         let lane_active = closing
             || !flow.anim_queue.is_empty()
-            || (app.server_running && app.ngrok_running && app.remote_connected);
+            || (app.server_running && app.tunnel_is_running() && app.remote_connected);
         let direction = Some(flow_direction(Some(flow), now_millis)).filter(|_| lane_active);
         let phase = flow_phase(flow, now_millis);
         let lit = flow_lit_count(Some(flow), now_millis, FLOW_ROW_CELLS);
         let lane = debug_lane(direction, lit, FLOW_ROW_CELLS);
         rows.push(format!(
-            "flow {} phase={:<8} tool={:<16} Your computer {} ChatGPT Web (via Ngrok)",
-            flow.short_id, phase, latest_action, lane
+            "flow {} phase={:<8} tool={:<16} Your computer {} ChatGPT Web (via {})",
+            flow.short_id, phase, latest_action, lane, app.tunnel_provider.label()
         ));
     }
     if rows.is_empty() {
@@ -1752,12 +1756,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app = state.lock().await;
         (app.workspace_root.clone(), app.port)
     };
-    {
+    let tunnel = {
         let mut app = state.lock().await;
         if let Some(handle) = app.server_handle.take() {
-            handle.abort();
-        }
-        if let Some(handle) = app.ngrok_task.take() {
             handle.abort();
         }
         if let Some(child) = app.remote_browser_child.as_mut() {
@@ -1767,10 +1768,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = child.start_kill();
         }
         app.server_running = false;
-        app.ngrok_running = false;
-        app.ngrok_url = None;
+        app.tunnel_status = Some(TunnelStatus::Stopped);
+        app.public_url = None;
         app.remote_connected = false;
         app.last_remote_activity_ms = None;
+        app.tunnel_task.take()
+    };
+    if let Some(tunnel) = tunnel {
+        tunnel.stop().await;
     }
     let _ = workspace_router::unregister_workspace(&registered_workspace, registered_port);
     {
@@ -1806,18 +1811,28 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
 
     let mcp_slug = {
         let mut app = state.lock().await;
-        if let Some(mcp_slug) = load_app_config()?.mcp_slug {
+        let config = load_app_config()?;
+        if app.tunnel_provider != config.tunnel_provider {
+            return Err(std::io::Error::other(
+                "Tunnel provider changed while CatDesk was starting; restart CatDesk",
+            ));
+        }
+        if let Some(mcp_slug) = config.mcp_slug {
             app.mcp_slug = mcp_slug;
         }
         app.persist_state_with_log();
         app.mcp_slug.clone()
     };
 
-    if let Err(error) = ensure_background_router(&mcp_slug).await {
-        drop(client);
-        drop(start_lock);
-        return Err(error);
-    }
+    let provider = state.lock().await.tunnel_provider;
+    let health = match ensure_background_router(&mcp_slug, provider).await {
+        Ok(health) => health,
+        Err(error) => {
+            drop(client);
+            drop(start_lock);
+            return Err(error);
+        }
+    };
     let port = tokio::task::spawn_blocking({
         let root = workspace_root.clone();
         move || workspace_router::reserve_worker_port(&root)
@@ -1838,36 +1853,18 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                     .await
                     .ok()
                     .and_then(Result::ok);
-            let router_url = format!("http://127.0.0.1:3200/{}", heartbeat_mcp_slug);
-            let router_health = async {
-                reqwest::Client::new()
-                    .get(router_url)
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .ok()?
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-            }
-            .await;
-            let tunnel_status = router_health
-                .as_ref()
-                .filter(|health| health.get("router").and_then(serde_json::Value::as_bool) == Some(true))
-                .and_then(|health| health.get("ngrokRunning").and_then(serde_json::Value::as_bool));
-            let connected = tunnel_status == Some(true);
-            let ngrok_url = router_health
-                .as_ref()
-                .and_then(|health| health.get("ngrokUrl").and_then(serde_json::Value::as_str))
-                .map(str::to_owned);
+            let health = workspace_router::router_health(&heartbeat_mcp_slug)
+                .await
+                .filter(|health| health.tunnel_provider == provider);
+            let router_needs_restart = health.as_ref().is_none_or(|health| {
+                provider == TunnelProvider::Ngrok && health.tunnel_status == TunnelStatus::Stopped
+            });
             {
                 let mut app = heartbeat_state.lock().await;
                 app.dashboard_routing = dashboard;
-                app.router_tunnel_status = tunnel_status;
-                app.ngrok_running = connected;
-                app.ngrok_url = if connected { ngrok_url } else { None };
+                apply_router_health(&mut app, health);
             }
-            if !connected
+            if router_needs_restart
                 && let Some(start_lock) =
                     tokio::task::spawn_blocking(workspace_router::acquire_router_start_lock)
                         .await
@@ -1875,7 +1872,9 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                         .and_then(Result::ok)
             {
                 let _start_lock = start_lock;
-                let _ = ensure_background_router(&heartbeat_mcp_slug).await;
+                if let Ok(health) = ensure_background_router(&heartbeat_mcp_slug, provider).await {
+                    apply_router_health(&mut *heartbeat_state.lock().await, Some(health));
+                }
             }
         }
     });
@@ -1884,6 +1883,7 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
         let mut app = state.lock().await;
         app.port = port;
         app.workspace_worker = true;
+        apply_router_health(&mut app, Some(health));
         app.router_client_guard = Some(client);
         app.router_client_heartbeat = Some(heartbeat);
         app.log(
@@ -1897,9 +1897,38 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
     Ok(())
 }
 
-async fn ensure_background_router(mcp_slug: &str) -> std::io::Result<()> {
-    if workspace_router::router_is_running(mcp_slug).await {
-        return Ok(());
+fn apply_router_health(app: &mut AppState, health: Option<workspace_router::RouterHealth>) {
+    if let Some(health) = health {
+        app.tunnel_status = Some(health.tunnel_status);
+        app.public_url = health.public_url.filter(|_| app.tunnel_is_running());
+        if app.tunnel_error != health.tunnel_error
+            && let Some(error) = &health.tunnel_error
+        {
+            app.log("ERROR", format!("{} Tunnel: {error}", health.tunnel_provider.label()));
+        }
+        app.tunnel_error = health.tunnel_error;
+    } else {
+        app.tunnel_status = None;
+        app.public_url = None;
+        app.tunnel_error = None;
+    }
+}
+
+async fn ensure_background_router(
+    mcp_slug: &str,
+    provider: TunnelProvider,
+) -> std::io::Result<workspace_router::RouterHealth> {
+    let check_provider = |health: workspace_router::RouterHealth| {
+        if health.tunnel_provider != provider {
+            Err(std::io::Error::other(
+                "Quit all CatDesk workspaces before switching tunnel providers",
+            ))
+        } else {
+            Ok(health)
+        }
+    };
+    if let Some(health) = workspace_router::router_health(mcp_slug).await {
+        return check_provider(health);
     }
 
     let executable = std::env::current_exe()?;
@@ -1910,14 +1939,17 @@ async fn ensure_background_router(mcp_slug: &str) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()?;
 
-    // ngrok authentication and tunnel setup may take longer than five seconds.
     for _ in 0..300 {
-        if workspace_router::router_is_running(mcp_slug).await {
-            return Ok(());
+        if let Some(health) = workspace_router::router_health(mcp_slug).await {
+            return check_provider(health);
         }
         if let Some(status) = child.try_wait()? {
+            let hint = match provider {
+                TunnelProvider::Ngrok => "; check ngrok credentials and domain",
+                TunnelProvider::Cloudflare => "; check whether port 3200 is in use",
+            };
             return Err(std::io::Error::other(format!(
-                "CatDesk background router exited during startup ({status}); check ngrok credentials and domain"
+                "CatDesk background router exited during startup ({status}){hint}"
             )));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1939,25 +1971,34 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (ui_events, _ui_event_rx) = unbounded_channel();
-    let (mcp_path, command_jobs) = {
+    let (mcp_path, command_jobs, provider) = {
         let app = state.lock().await;
-        (app.mcp_path(), app.command_jobs.clone())
+        (app.mcp_path(), app.command_jobs.clone(), app.tunnel_provider)
     };
-    let router = server::router(state.clone(), None, command_jobs, mcp_path, ui_events);
+    let mut router = server::router(state.clone(), None, command_jobs, mcp_path, ui_events);
     let listener =
-        tokio::net::TcpListener::bind(format!("127.0.0.1:{}", workspace_router::ROUTER_PORT))
-            .await?;
+        tokio::net::TcpListener::bind(("127.0.0.1", workspace_router::ROUTER_PORT)).await?;
 
     {
         let mut app = state.lock().await;
         app.server_running = true;
         app.log("INFO", "Background workspace router started".into());
     }
-    if let Err(error) = ngrok::start(state.clone()).await {
-        return Err(std::io::Error::other(format!(
-            "background router could not start ngrok: {error}"
-        ))
-        .into());
+    match provider {
+        TunnelProvider::Ngrok => ngrok::start(state.clone())
+            .await
+            .map_err(|error| std::io::Error::other(format!(
+                "background router could not start ngrok: {error}"
+            )))?,
+        TunnelProvider::Cloudflare => {
+            let probe = cloudflare::PublicProbe::new();
+            router = server::with_cloudflare_probe(router, &probe);
+            if let Err(error) = cloudflare::start(state.clone(), probe).await {
+                let mut app = state.lock().await;
+                app.tunnel_status = Some(TunnelStatus::Stopped);
+                app.tunnel_error = Some(error);
+            }
+        }
     }
 
     // Keep the startup lock from the final no-client check until axum has
@@ -1973,7 +2014,9 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if !state_for_shutdown.lock().await.ngrok_running {
+                if provider == TunnelProvider::Ngrok
+                    && !state_for_shutdown.lock().await.tunnel_is_running()
+                {
                     break;
                 }
                 let has_clients =
@@ -2007,19 +2050,21 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .await;
+    let tunnel = {
+        let mut app = state.lock().await;
+        app.server_running = false;
+        app.tunnel_status = Some(TunnelStatus::Stopped);
+        app.public_url = None;
+        app.tunnel_task.take()
+    };
+    if let Some(tunnel) = tunnel {
+        tunnel.stop().await;
+    }
     shutdown_lock
         .lock()
         .expect("router shutdown lock poisoned")
         .take();
     serve_result?;
-
-    let mut app = state.lock().await;
-    if let Some(handle) = app.ngrok_task.take() {
-        handle.abort();
-    }
-    app.server_running = false;
-    app.ngrok_running = false;
-    app.ngrok_url = None;
     Ok(())
 }
 
@@ -2078,14 +2123,23 @@ async fn run_app(
         }
     }
 
-    let continue_run = run_ngrok_auth_setup(terminal, state.clone()).await?;
-    if !continue_run {
-        return Ok(());
-    }
-
-    let continue_run = run_ngrok_domain_setup(terminal, state.clone()).await?;
-    if !continue_run {
-        return Ok(());
+    let provider = load_app_config()?.tunnel_provider;
+    state.lock().await.tunnel_provider = provider;
+    match provider {
+        TunnelProvider::Ngrok => {
+            if !run_ngrok_auth_setup(terminal, state.clone()).await?
+                || !run_ngrok_domain_setup(terminal, state.clone()).await?
+            {
+                return Ok(());
+            }
+        }
+        TunnelProvider::Cloudflare => {
+            if std::env::var("PORT").is_ok_and(|value| value.parse::<u16>().is_ok()) {
+                return Err(std::io::Error::other(
+                    "Cloudflare Tunnel uses the shared Router on port 3200; start CatDesk without PORT",
+                ).into());
+            }
+        }
     }
 
     prepare_shared_workspace_router(state.clone()).await?;
@@ -3407,6 +3461,7 @@ mod tests {
         pad_right_to_cell_width, parse_terminal_profile_choice, terminal_cell_width,
         text_input_key_is_cancel, trim_line, wrap_log_message,
     };
+    use crate::tunnel::{TunnelProvider, TunnelStatus};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
     use std::collections::HashMap;
@@ -3723,6 +3778,168 @@ mod tests {
     }
 
     #[test]
+    fn cloudflare_prompts_keep_completed_steps_and_append_the_next_step() {
+        use super::CloudflareSetupPage::{Hostname, Token};
+
+        for (width, height) in [(44, 24), (100, 30)] {
+            for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
+                for keep_saved_token in [false, true] {
+                    let masked = super::prompt_value("private-test-token", true);
+                    let host_label = language.text("Public hostname", "公開網域");
+                    let hostname = "catdesk.example.com";
+                    let copied = language.text(" (copied)", "（已複製）");
+                    let token_submit = language.text("Press Enter to continue.", "按 Enter 繼續。");
+                    let render = |page, scroll| {
+                        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                        let mut layout = (Rect::default(), 0);
+                        terminal
+                            .draw(|frame| {
+                                layout = super::draw_cloudflare_setup_prompt(
+                                    frame, language, &masked, hostname, page, keep_saved_token,
+                                    Some(copied), None, scroll,
+                                );
+                            })
+                            .unwrap();
+                        let screen = terminal_buffer_text(&terminal);
+                        let (link, scroll_limit) = layout;
+                        let buffer = terminal.backend().buffer();
+                        let field_x = link.x + 3;
+                        assert_eq!(buffer[(link.x, link.y)].symbol(), "1", "{screen}");
+                        let rows = screen.lines().collect::<Vec<_>>();
+                        let url_row = rows.iter().position(|line| line.contains("https://dash.cloudflare.com"))
+                            .expect("visible Cloudflare URL") as u16;
+                        assert!(url_row < link.bottom(), "{screen}");
+                        for row in url_row..link.bottom() {
+                            assert!(
+                                (link.x..field_x).all(|x| buffer[(x, row)].symbol() == " "),
+                                "{screen}"
+                            );
+                            assert!(!buffer[(field_x, row)].symbol().trim().is_empty(), "{screen}");
+                        }
+                        let url = rows[usize::from(url_row)..usize::from(link.bottom())]
+                            .iter()
+                            .map(|row| row.replace(['│', ' '], ""))
+                            .collect::<String>();
+                        assert!(url.contains(super::CLOUDFLARE_SETUP_URL), "{screen}");
+                        assert!(!screen.contains("private-test-token"), "{screen}");
+                        assert!(!screen.contains("Ctrl+C"), "{screen}");
+                        (screen, link, scroll_limit)
+                    };
+                    let (first, first_link, first_scroll) = render(Token, 0);
+                    let first_rows = first.lines().collect::<Vec<_>>();
+                    let locate = |rows: &[&str], label: &str| {
+                        rows.iter().position(|line| line.contains(label))
+                            .unwrap_or_else(|| panic!("missing {label:?}:\n{}", rows.join("\n")))
+                    };
+                    let field_row = |rows: &[&str], label: &str| {
+                        rows.iter().position(|line| line.contains('┌') && line.contains(label))
+                            .unwrap_or_else(|| panic!("missing field {label:?}:\n{}", rows.join("\n")))
+                    };
+                    let step_one = language.text("1. Open Tunnels in the Cloudflare", "1. 開啟 Cloudflare 後台");
+                    let step_two = locate(&first_rows, "2. Create Tunnel");
+                    assert!(locate(&first_rows, step_one) < step_two, "{first}");
+                    assert!(locate(&first_rows, language.text("dashboard", "後台")) < step_two, "{first}");
+                    let token_y = field_row(&first_rows, "Tunnel token");
+                    let enter_y = locate(&first_rows, token_submit);
+                    let host_y = field_row(&first_rows, host_label);
+                    let copy = language.text("Copy the command", "複製含有 token");
+                    let copy_prefix = first_rows[locate(&first_rows, copy)].split_once(copy).unwrap().0;
+                    assert_eq!(terminal_cell_width(copy_prefix), usize::from(first_link.x + 3), "{first}");
+                    assert!(step_two < token_y, "{first}");
+                    assert_eq!(enter_y, token_y + 3, "{first}");
+                    assert_eq!(host_y, enter_y + 1, "{first}");
+                    assert_eq!(first_scroll, 0);
+                    assert!(first_rows[token_y + 1].contains('>'), "{first}");
+                    assert!(!first_rows[host_y + 1].contains('>'), "{first}");
+                    assert!(!first.contains("Add route"), "{first}");
+                    assert_eq!(first.contains(language.text("Leave blank", "留空就保留原本")), keep_saved_token);
+
+                    for connecting in [true, false] {
+                        if !connecting && !keep_saved_token {
+                            continue;
+                        }
+                        let page = Hostname { connecting };
+                        let (after, after_link, limit) = render(page, 0);
+                        let rows = after.lines().collect::<Vec<_>>();
+                        let next_host_y = field_row(&rows, host_label);
+                        assert_eq!(after_link, first_link, "{after}");
+                        assert_eq!(&rows[..=token_y], &first_rows[..=token_y], "{after}");
+                        assert_eq!(rows[enter_y], first_rows[enter_y], "{after}");
+                        assert!(rows[token_y + 1].contains(masked.as_ref()), "{after}");
+                        assert!(!rows[token_y + 1].contains('>'), "{after}");
+                        assert!(rows[next_host_y + 1].contains('>'), "{after}");
+                        assert!(rows[next_host_y + 1].contains(hostname), "{after}");
+                        assert!(after.contains(language.text("[Enter] Save", "[Enter] 儲存")), "{after}");
+                        let host_step = if connecting {
+                            language.text("4. Paste the Full hostname", "4. 把 Full hostname")
+                        } else {
+                            language.text("3. Confirm or edit", "3. 確認或修改")
+                        };
+                        assert!(locate(&rows, host_step) < next_host_y, "{after}");
+                        assert!(locate(&rows, language.text("Enter to save", "按 Enter 儲存")) > next_host_y, "{after}");
+
+                        if connecting {
+                            let step_three = language.text("3. Once connected", "3. 等後台顯示已連線");
+                            assert!(enter_y < locate(&rows, step_three), "{after}");
+                            assert!(locate(&rows, step_three) < locate(&rows, host_step), "{after}");
+                            let mut route_screens = after.clone();
+                            for offset in 1..=limit {
+                                let (scrolled, _, _) = render(page, offset);
+                                let scrolled_rows = scrolled.lines().collect::<Vec<_>>();
+                                assert_eq!(field_row(&scrolled_rows, host_label), next_host_y, "{scrolled}");
+                                assert_eq!(locate(&scrolled_rows, step_three), locate(&rows, step_three), "{scrolled}");
+                                route_screens.push_str(&scrolled);
+                            }
+                            for detail in [
+                                language.text("Click the name of the tunnel", "點剛建立的 Tunnel 名稱"),
+                                "Routes", "Published application", "Subdomain", "Domain",
+                                "Path", "http://127.0.0.1:3200", "Add route",
+                                language.text("No trailing /", "網址末尾不加 /"),
+                            ] {
+                                assert!(route_screens.contains(detail), "{detail}:\n{route_screens}");
+                            }
+                            if limit > 0 {
+                                assert!(after.contains("↑/↓"), "{after}");
+                            }
+                        } else {
+                            assert_eq!(limit, 0);
+                            assert!(!after.contains("Add route"), "{after}");
+                            assert!(!after.contains("Continue."), "{after}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_show_the_selected_tunnel_without_exposing_the_token() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 55)).unwrap();
+        terminal.draw(|frame| {
+            draw_settings(
+                frame,
+                super::ShowDetailMode::Expanded,
+                super::WidgetCornerStyle::Rounded,
+                UiLanguage::English,
+                false,
+                false,
+                false,
+                "test-slug",
+                None,
+                TunnelProvider::Cloudflare,
+                None,
+                &super::UsageTotals::default(),
+                super::ShowDetailMode::all().len() + super::WidgetCornerStyle::all().len() + 6,
+                false,
+                false,
+            )
+        }).unwrap();
+        let text = terminal_buffer_text(&terminal);
+        assert!(text.contains("Tunnel provider  [Cloudflare]"), "{text}");
+        assert_eq!(super::prompt_value("test-cloudflare-token", true), "*********************");
+    }
+
+    #[test]
     fn settings_starts_at_widget_options_without_appearance_choices() {
         let mut terminal = Terminal::new(TestBackend::new(140, 50)).expect("create terminal");
         for language in [UiLanguage::English, UiLanguage::TraditionalChinese] {
@@ -3737,6 +3954,8 @@ mod tests {
                         false,
                         false,
                         "test-slug",
+                        None,
+                        TunnelProvider::Ngrok,
                         None,
                         &super::UsageTotals::default(),
                         0,
@@ -4058,8 +4277,8 @@ mod tests {
         )
         .unwrap();
         app.server_running = true;
-        app.ngrok_running = true;
-        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.tunnel_status = Some(TunnelStatus::Running);
+        app.public_url = Some("https://catdesk.invalid".into());
         app.mcp_slug = "demo".into();
         app.log("INFO", "MCP Server started on port 3200".into());
         let url = app.public_mcp_url().unwrap();
@@ -4168,9 +4387,9 @@ mod tests {
         )
         .unwrap();
         app.server_running = true;
-        app.ngrok_running = true;
+        app.tunnel_status = Some(TunnelStatus::Running);
         app.is_returning_user = true;
-        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.public_url = Some("https://catdesk.invalid".into());
         app.mcp_slug = "demo".into();
         let url = app.public_mcp_url().unwrap();
         let palette = TUI_PALETTE;
@@ -4367,7 +4586,7 @@ mod tests {
             AppState::new_for_test(3201, local_workspace.into(), workspace.join("config.toml"))
                 .unwrap();
         app.server_running = true;
-        app.ngrok_running = true;
+        app.tunnel_status = Some(TunnelStatus::Running);
         app.is_returning_user = true;
         app.mcp_slug = "local-demo".into();
         let own_base = "https://catdesk.invalid";
@@ -4449,10 +4668,9 @@ mod tests {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 app.workspace_worker = true;
                 app.dashboard_routing = Some(DashboardRouting::for_test(&peer_paths));
-                app.router_tunnel_status = Some(true);
                 app.server_running = true;
-                app.ngrok_running = true;
-                app.ngrok_url = Some(own_base.to_owned());
+                app.tunnel_status = Some(TunnelStatus::Running);
+                app.public_url = Some(own_base.to_owned());
                 let url = app.public_mcp_url().unwrap();
                 let screen = render(&mut terminal, &app, false);
                 let rows: Vec<_> = screen.lines().collect();
@@ -4523,10 +4741,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
             app.workspace_worker = true;
             app.dashboard_routing = None;
-            app.router_tunnel_status = None;
+            app.tunnel_status = None;
             app.server_running = false;
-            app.ngrok_running = false;
-            app.ngrok_url = None;
+            app.public_url = None;
             let single = render(&mut terminal, &app, false);
             assert!(!single.contains(['✅', '❌']), "{single}");
             assert_eq!(health_colors(&terminal, &single), [palette.danger_fg, palette.muted_fg]);
@@ -4539,7 +4756,7 @@ mod tests {
                 "/tmp/Docs", "/tmp/A", "/tmp/B", "/tmp/C", "/tmp/D",
             ]));
             app.server_running = true;
-            app.router_tunnel_status = Some(false);
+            app.tunnel_status = Some(TunnelStatus::Stopped);
             let summarized = render(&mut terminal, &app, false);
             let rows: Vec<_> = summarized.lines().collect();
             let top = rows.iter().position(|row| row.contains("╭────────╮")).unwrap();
@@ -4551,7 +4768,7 @@ mod tests {
             assert_eq!(health_colors(&terminal, &summarized), [palette.success_fg, palette.danger_fg]);
 
             app.workspace_worker = false;
-            app.ngrok_running = true;
+            app.tunnel_status = Some(TunnelStatus::Running);
             let standalone = render(&mut terminal, &app, false);
             assert!(!standalone.contains("Router"));
             assert!(!standalone.contains(peers_label));
@@ -4600,10 +4817,9 @@ mod tests {
                 .unwrap();
         app.workspace_worker = true;
         app.server_running = true;
-        app.ngrok_running = true;
-        app.router_tunnel_status = Some(true);
+        app.tunnel_status = Some(TunnelStatus::Running);
         app.is_returning_user = true;
-        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.public_url = Some("https://catdesk.invalid".into());
         app.dashboard_routing = Some(DashboardRouting {
             workspaces: vec![
                 DashboardWorkspace {
@@ -5148,7 +5364,7 @@ mod tests {
         app.is_returning_user = true;
         app.server_running = true;
         app.remote_connected = true;
-        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.public_url = Some("https://catdesk.invalid".into());
         let mut routing = DashboardRouting::for_test(&["/tmp/Docs", "/tmp/Playground"]);
         routing.workspaces[0].sessions.push(dashboard_test_session("SessionA"));
         routing.workspaces[1].sessions.push(dashboard_test_session("SessionB"));
@@ -5212,8 +5428,8 @@ mod tests {
         let mut app = AppState::new_for_test(3201, "/tmp/Project".into(), workspace.join("config.toml"))
             .unwrap();
         app.server_running = true;
-        app.ngrok_running = true;
-        app.ngrok_url = Some("https://catdesk.invalid".into());
+        app.tunnel_status = Some(TunnelStatus::Running);
+        app.public_url = Some("https://catdesk.invalid".into());
         app.is_returning_user = true;
         let peers = ["/test/private-account/Docs", "/test/private-token/Playground"];
         let render = |terminal: &mut Terminal<TestBackend>,
@@ -5317,7 +5533,6 @@ mod tests {
                     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                     app.workspace_worker = worker;
                     app.dashboard_routing = worker.then(|| DashboardRouting::for_test(peer_paths));
-                    app.router_tunnel_status = worker.then_some(true);
                     app.flows.clear();
                     app.remote_connected = false;
                     let idle = render(&mut terminal, &app, false, false);
@@ -5841,54 +6056,583 @@ fn draw_workspace_selection_modal(
     f.render_widget(footer, chunks[2]);
 }
 
+#[derive(Clone, Copy)]
+enum CloudflareSetupPage {
+    Token,
+    Hostname { connecting: bool },
+}
+
+struct CloudflareGuide<'a> {
+    language: UiLanguage,
+    page: CloudflareSetupPage,
+    keep_saved_token: bool,
+    copy_feedback: &'a mut Option<&'static str>,
+    inactive_value: &'a str,
+    connection: Option<&'a mut cloudflare::SetupConnection>,
+}
+
+fn wrapped_prompt_rows(paragraph: &Paragraph<'_>, max_area: Rect) -> u16 {
+    // Measure with the same renderer used on screen, including wide characters
+    // and word wraps, without changing the visible buffer.
+    let area = Rect::new(0, 0, max_area.width.max(1), max_area.height);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(paragraph.clone(), area, &mut buffer);
+    buffer
+        .content()
+        .chunks_exact(usize::from(area.width))
+        .rposition(|row| row.iter().any(|cell| !cell.symbol().trim().is_empty()))
+        .map_or(0, |last| (last + 1) as u16)
+}
+
+fn draw_cloudflare_setup_prompt(
+    f: &mut Frame,
+    language: UiLanguage,
+    token_preview: &str,
+    hostname: &str,
+    page: CloudflareSetupPage,
+    keep_saved_token: bool,
+    copy_feedback: Option<&str>,
+    input_error: Option<&str>,
+    route_scroll: u16,
+) -> (Rect, u16) {
+    let palette = TUI_PALETTE;
+    let entering_token = matches!(page, CloudflareSetupPage::Token);
+    let adding_route = matches!(page, CloudflareSetupPage::Hostname { connecting: true });
+    let terminal = f.area();
+    // Reserve the same top anchor in both stages. The border grows only
+    // when the additional steps appear, not before.
+    let max_height = terminal.height.min(30);
+    let max_area = Rect {
+        y: terminal.y + (terminal.height - max_height) / 2,
+        height: max_height,
+        ..centered_rect(94, max_height, terminal)
+    };
+    let block = Block::bordered()
+        .title(language.text(" Cloudflare Tunnel setup ", " Cloudflare Tunnel 設定 "))
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.border_fg));
+    let margin = Margin { horizontal: 1, vertical: 0 };
+    let step_body = |area: Rect| {
+        let indent = 3.min(area.width.saturating_sub(1));
+        Rect::new(area.x + indent, area.y, area.width - indent, area.height)
+    };
+    let max_body = step_body(block.inner(max_area).inner(margin));
+
+    let link = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(
+                language.text(
+                    "Open Tunnels in the Cloudflare dashboard",
+                    "開啟 Cloudflare 後台的 Tunnels 頁面",
+                ),
+                Style::default().fg(palette.title_fg),
+            ),
+            Span::styled(
+                copy_feedback.unwrap_or(language.text(" (click to copy)", "（點擊複製）")),
+                Style::default().fg(palette.secondary_fg),
+            ),
+        ]),
+        Line::styled(
+            CLOUDFLARE_SETUP_URL,
+            Style::default()
+                .fg(palette.primary_fg)
+                .add_modifier(Modifier::UNDERLINED),
+        ),
+    ])
+    .wrap(Wrap { trim: false });
+
+    let mut token_steps = vec![
+        Line::from("Create Tunnel → Install and Run"),
+        Line::from(language.text(
+            "Copy the command with the token.",
+            "複製含有 token 的指令。",
+        )),
+        Line::from(language.text(
+            "Paste into Tunnel token. Do not run it.",
+            "貼進 Tunnel token 欄位，不用執行。",
+        )),
+    ];
+    if keep_saved_token {
+        token_steps.push(Line::from(language.text(
+            "Leave blank to keep your token.",
+            "留空就保留原本的 token。",
+        )));
+    }
+    let token_color = if entering_token { palette.primary_fg } else { palette.muted_fg };
+    let token_guide = Paragraph::new(token_steps)
+        .style(Style::default().fg(token_color))
+        .wrap(Wrap { trim: false });
+    let token_submit = Paragraph::new(language.text("Press Enter to continue.", "按 Enter 繼續。"))
+        .style(Style::default().fg(token_color))
+        .wrap(Wrap { trim: false });
+
+    let route_start = Paragraph::new(if adding_route {
+        language.text(
+            "Once connected, click Continue.",
+            "等後台顯示已連線，再按 Continue。",
+        )
+    } else {
+        ""
+    })
+    .style(Style::default().fg(palette.primary_fg))
+    .wrap(Wrap { trim: false });
+    let route_guide = Paragraph::new(if adding_route {
+        vec![
+            Line::from(language.text(
+                "Click the name of the tunnel you just created → select the Routes tab.",
+                "點剛建立的 Tunnel 名稱，再選 Routes 頁籤。",
+            )),
+            Line::from("Add route → Published application"),
+            Line::from(language.text(
+                "Subdomain: e.g. catdesk",
+                "Subdomain 建議填 catdesk。",
+            )),
+            Line::from(language.text(
+                "Domain: yours. Path: blank.",
+                "Domain 選你的網域，Path 留空。",
+            )),
+            Line::styled(
+                "Service URL: http://127.0.0.1:3200",
+                Style::default().fg(palette.secondary_fg),
+            ),
+            Line::from(language.text(
+                "No trailing /. Click Add route.",
+                "網址末尾不加 /，再按 Add route。",
+            )),
+        ]
+    } else {
+        Vec::new()
+    })
+    .style(Style::default().fg(palette.primary_fg))
+    .wrap(Wrap { trim: false });
+    let host_guide = Paragraph::new(match page {
+        CloudflareSetupPage::Token => "",
+        CloudflareSetupPage::Hostname { connecting: true } => language.text(
+            "Paste the Full hostname below.",
+            "把 Full hostname 填進公開網域。",
+        ),
+        CloudflareSetupPage::Hostname { connecting: false } => language.text(
+            "Confirm or edit the saved hostname.",
+            "確認或修改原本的公開網域。",
+        ),
+    })
+    .style(Style::default().fg(palette.primary_fg))
+    .wrap(Wrap { trim: false });
+    let host_submit = Paragraph::new(if entering_token {
+        ""
+    } else {
+        language.text(
+            "Enter to save, then Esc to the launcher.",
+            "按 Enter 儲存，再按 Esc 回啟動畫面。",
+        )
+    })
+    .style(Style::default().fg(palette.primary_fg))
+    .wrap(Wrap { trim: false });
+
+    let link_rows = wrapped_prompt_rows(&link, max_body);
+    let token_rows = wrapped_prompt_rows(&token_guide, max_body);
+    let token_submit_rows = wrapped_prompt_rows(&token_submit, max_body);
+    let route_start_rows = wrapped_prompt_rows(&route_start, max_body);
+    let route_rows = wrapped_prompt_rows(&route_guide, max_body);
+    let host_rows = wrapped_prompt_rows(&host_guide, max_body);
+    let host_submit_rows = wrapped_prompt_rows(&host_submit, max_body);
+    let area = Rect {
+        // Border, two three-row inputs, and the footer take nine rows.
+        height: (link_rows + token_rows + token_submit_rows + route_start_rows + route_rows
+            + host_rows + host_submit_rows + 9)
+            .min(max_area.height),
+        ..max_area
+    };
+    let inner = block.inner(area).inner(margin);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let parts = Layout::vertical([
+        Constraint::Length(link_rows),
+        Constraint::Length(token_rows),
+        Constraint::Length(3),
+        Constraint::Length(token_submit_rows),
+        Constraint::Length(route_start_rows),
+        Constraint::Min(0),
+        Constraint::Length(host_rows),
+        Constraint::Length(3),
+        Constraint::Length(host_submit_rows),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let step_number = |f: &mut Frame<'_>, number: &'static str, color: Color, area: Rect| {
+        f.render_widget(
+            Paragraph::new(number).style(Style::default().fg(color)),
+            Rect { width: area.width.min(2), height: area.height.min(1), ..area },
+        );
+    };
+    let input = |title: &str, value: &str, active| {
+        let (marker, caret, border) = if active {
+            (">", "_", palette.key_fg)
+        } else {
+            (" ", "", palette.border_fg)
+        };
+        Paragraph::new(format!(" {marker} {value}{caret}"))
+            .style(Style::default().fg(palette.title_fg))
+            .block(
+                Block::bordered()
+                    .title(title.to_string())
+                    .border_type(palette.border_type)
+                    .border_style(Style::default().fg(border)),
+            )
+    };
+    let token_label = if keep_saved_token {
+        language.text(" Tunnel token (blank to keep) ", " Tunnel token（留空就保留） ")
+    } else {
+        " Tunnel token "
+    };
+    let route_scroll_limit = route_rows.saturating_sub(parts[5].height);
+    step_number(f, "1.", palette.title_fg, parts[0]);
+    f.render_widget(link, step_body(parts[0]));
+    step_number(f, "2.", token_color, parts[1]);
+    f.render_widget(token_guide, step_body(parts[1]));
+    f.render_widget(
+        input(token_label, token_preview, entering_token),
+        step_body(parts[2]),
+    );
+    f.render_widget(token_submit, step_body(parts[3]));
+    if adding_route {
+        step_number(f, "3.", palette.primary_fg, parts[4]);
+        f.render_widget(route_start, step_body(parts[4]));
+        f.render_widget(
+            route_guide.scroll((route_scroll.min(route_scroll_limit), 0)),
+            step_body(parts[5]),
+        );
+    }
+    if !entering_token {
+        let number = if adding_route { "4." } else { "3." };
+        step_number(f, number, palette.primary_fg, parts[6]);
+        f.render_widget(host_guide, step_body(parts[6]));
+    }
+    f.render_widget(
+        input(
+            language.text(" Public hostname ", " 公開網域 "),
+            hostname,
+            !entering_token,
+        ),
+        step_body(parts[7]),
+    );
+    f.render_widget(host_submit, step_body(parts[8]));
+    let next = if entering_token && keep_saved_token {
+        language.text("[Enter] Next  [Esc] Cancel", "[Enter] 下一步  [Esc] 取消")
+    } else if entering_token {
+        language.text("[Enter] Connect  [Esc] Cancel", "[Enter] 連線  [Esc] 取消")
+    } else if route_scroll_limit > 0 {
+        language.text("[Enter] Save  [Esc] Cancel  ↑/↓ Steps", "[Enter] 儲存  [Esc] 取消  ↑/↓ 步驟")
+    } else {
+        language.text("[Enter] Save  [Esc] Cancel", "[Enter] 儲存  [Esc] 取消")
+    };
+    let (footer, color) = input_error
+        .map(|error| (error, palette.danger_fg))
+        .unwrap_or((next, palette.muted_fg));
+    f.render_widget(Paragraph::new(footer).style(Style::default().fg(color)), parts[9]);
+    (parts[0], route_scroll_limit)
+}
+
 async fn run_prompt(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     prompt_title: &str,
     initial_value: &str,
+    mut cloudflare_guide: Option<CloudflareGuide<'_>>,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let mut input = initial_value.to_string();
+    let mut input_error = None;
+    let mut route_scroll = 0u16;
+    let secret = cloudflare_guide
+        .as_ref()
+        .is_some_and(|guide| matches!(guide.page, CloudflareSetupPage::Token));
     loop {
+        if let Some(connection) = cloudflare_guide
+            .as_mut()
+            .and_then(|guide| guide.connection.as_deref_mut())
+        {
+            connection.check_running().await.map_err(std::io::Error::other)?;
+        }
+        let mut copy_area = Rect::default();
+        let mut route_scroll_limit = 0;
         terminal.draw(|f| {
+            if let Some(guide) = &cloudflare_guide {
+                let preview = prompt_value(&input, secret);
+                let (token_preview, hostname) = if secret {
+                    (preview.as_ref(), guide.inactive_value)
+                } else {
+                    (guide.inactive_value, preview.as_ref())
+                };
+                (copy_area, route_scroll_limit) = draw_cloudflare_setup_prompt(
+                    f,
+                    guide.language,
+                    token_preview,
+                    hostname,
+                    guide.page,
+                    guide.keep_saved_token,
+                    *guide.copy_feedback,
+                    input_error,
+                    route_scroll,
+                );
+                return;
+            }
             let area = centered_rect(60, 20, f.area());
             let block = Block::default()
                 .title(prompt_title)
                 .borders(Borders::ALL)
                 .border_type(ratatui::widgets::BorderType::Rounded)
                 .style(Style::default().fg(Color::Yellow));
-
-            let text = Paragraph::new(format!("> {}_", input))
+            let text = Paragraph::new(format!("> {input}_"))
                 .block(block)
-                .wrap(ratatui::widgets::Wrap { trim: true });
-            f.render_widget(ratatui::widgets::Clear, area);
+                .wrap(Wrap { trim: true });
+            f.render_widget(Clear, area);
             f.render_widget(text, area);
         })?;
+        route_scroll = route_scroll.min(route_scroll_limit);
 
-        if crossterm::event::poll(std::time::Duration::from_millis(100))? {
-            let event = crossterm::event::read()?;
-            match event {
-                crossterm::event::Event::Paste(text) => {
-                    input.push_str(&text);
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Paste(text) => {
+                input.push_str(&text);
+                input_error = None;
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Enter => {
+                    let Some(guide) = &cloudflare_guide else {
+                        return Ok(Some(input));
+                    };
+                    let value = match guide.page {
+                        CloudflareSetupPage::Token => {
+                            if guide.keep_saved_token && input.trim().is_empty() {
+                                return Ok(Some(String::new()));
+                            }
+                            cloudflare::token_from_paste(&input).map(str::to_owned).map_err(|_| {
+                                guide.language.text("Paste a valid Tunnel token.", "請貼上有效的 Tunnel token。")
+                            })
+                        }
+                        CloudflareSetupPage::Hostname { .. } => {
+                            cloudflare::normalize_hostname(&input).map_err(|_| {
+                                guide.language.text("Enter a valid Full hostname.", "請填寫完整的公開網域。")
+                            })
+                        }
+                    };
+                    match value {
+                        Ok(value) => return Ok(Some(value)),
+                        Err(error) => input_error = Some(error),
+                    }
                 }
-                crossterm::event::Event::Key(key) => {
-                    if key.kind != crossterm::event::KeyEventKind::Press {
-                        continue;
+                KeyCode::Esc => return Ok(None),
+                KeyCode::Up if route_scroll_limit > 0 => {
+                    route_scroll = route_scroll.saturating_sub(1);
+                }
+                KeyCode::Down if route_scroll_limit > 0 => {
+                    route_scroll = route_scroll.saturating_add(1).min(route_scroll_limit);
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    input_error = None;
+                }
+                _ if key_is_clipboard_paste(&key) => {
+                    if let Some(text) = clipboard_paste() {
+                        input.push_str(&text);
+                        input_error = None;
                     }
-                    match key.code {
-                        crossterm::event::KeyCode::Enter => return Ok(Some(input)),
-                        crossterm::event::KeyCode::Esc => return Ok(None),
-                        crossterm::event::KeyCode::Backspace => {
-                            input.pop();
-                        }
-                        crossterm::event::KeyCode::Char(c) => {
-                            input.push(c);
-                        }
-                        _ => {}
-                    }
+                }
+                KeyCode::Char(c) => {
+                    input.push(c);
+                    input_error = None;
                 }
                 _ => {}
+            },
+            Event::Mouse(mouse)
+                if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
+                    && rect_contains(copy_area, mouse.column, mouse.row) =>
+            {
+                if let Some(guide) = &mut cloudflare_guide {
+                    *guide.copy_feedback = Some(if clipboard_copy(CLOUDFLARE_SETUP_URL) {
+                        guide.language.text(" (copied)", "（已複製）")
+                    } else {
+                        guide.language.text(" (copy failed)", "（複製失敗）")
+                    });
+                }
             }
+            _ => {}
         }
     }
+}
+
+fn prompt_value(input: &str, secret: bool) -> std::borrow::Cow<'_, str> {
+    if secret {
+        "*".repeat(input.chars().count().min(24)).into()
+    } else {
+        input.into()
+    }
+}
+
+fn pick_tunnel_provider(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    current: TunnelProvider,
+    language: UiLanguage,
+) -> std::io::Result<Option<TunnelProvider>> {
+    let providers = [TunnelProvider::Ngrok, TunnelProvider::Cloudflare];
+    let mut selected = usize::from(current == TunnelProvider::Cloudflare);
+    loop {
+        terminal.draw(|f| {
+            let area = centered_rect(86, 52, f.area());
+            f.render_widget(Clear, area);
+            let lines = providers.iter().enumerate().map(|(index, provider)| {
+                Line::styled(
+                    format!(" {} [{}] {}", if index == selected { ">" } else { " " }, index + 1, provider.label()),
+                    Style::default().fg(if index == selected { TUI_PALETTE.key_fg } else { TUI_PALETTE.primary_fg }),
+                )
+            }).chain([
+                Line::styled(
+                    language.text(
+                        "   Requires a domain on Cloudflare.",
+                        "   須先把自己的網域加到 Cloudflare。",
+                    ),
+                    Style::default().fg(TUI_PALETTE.warning_fg),
+                ),
+                Line::from(""),
+                Line::from(language.text(" [Enter] Select  [Esc] Back", " [Enter] 選擇  [Esc] 返回")),
+            ]).collect::<Vec<_>>();
+            f.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(Block::bordered().title(language.text(" Tunnel provider ", " 隧道服務 "))),
+                area,
+            );
+        })?;
+
+        if !event::poll(UI_POLL_INTERVAL)? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Up => selected = 0,
+            KeyCode::Down => selected = 1,
+            KeyCode::Char('1') => return Ok(Some(TunnelProvider::Ngrok)),
+            KeyCode::Char('2') => return Ok(Some(TunnelProvider::Cloudflare)),
+            KeyCode::Enter => return Ok(Some(providers[selected])),
+            KeyCode::Esc => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+async fn run_tunnel_settings(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    state: SharedState,
+    language: UiLanguage,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let busy = language.text(
+        "Quit all other CatDesk workspaces before changing the tunnel.",
+        "請先關閉其他 CatDesk 工作區，再變更隧道設定。",
+    );
+    if tokio::task::spawn_blocking(workspace_router::has_live_router_clients).await?? {
+        return Err(std::io::Error::other(busy).into());
+    }
+    let config = load_app_config()
+        .map_err(|_| std::io::Error::other("Could not read CatDesk tunnel settings"))?;
+    let Some(provider) = pick_tunnel_provider(terminal, config.tunnel_provider, language)? else {
+        return Ok(());
+    };
+
+    let keep_saved_token = config.cloudflare_tunnel_token.is_some();
+    let mut copy_feedback = None;
+    let token = if provider == TunnelProvider::Cloudflare {
+        let Some(entered) = run_prompt(
+            terminal,
+            " Tunnel token ",
+            "",
+            Some(CloudflareGuide {
+                language,
+                page: CloudflareSetupPage::Token,
+                keep_saved_token,
+                copy_feedback: &mut copy_feedback,
+                inactive_value: config.cloudflare_hostname.as_deref().unwrap_or_default(),
+                connection: None,
+            }),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if entered.is_empty() {
+            config.cloudflare_tunnel_token.clone()
+        } else {
+            Some(entered)
+        }
+    } else {
+        None
+    };
+
+    // A Router must not start while the short-lived setup connection owns
+    // its origin port. Keep the same lock until the settings are saved.
+    let _start_lock = tokio::task::spawn_blocking(workspace_router::acquire_router_start_lock).await??;
+    let slug = state.lock().await.mcp_slug.clone();
+    if tokio::task::spawn_blocking(workspace_router::has_live_router_clients).await??
+        || workspace_router::router_health(&slug).await.is_some()
+    {
+        return Err(std::io::Error::other(busy).into());
+    }
+
+    let cloudflare_settings = if let Some(token) = token {
+        let saved_hostname = config
+            .cloudflare_hostname
+            .as_deref()
+            .filter(|_| config.cloudflare_tunnel_token.as_ref() == Some(&token));
+        let mut connection = if saved_hostname.is_none() {
+            Some(cloudflare::SetupConnection::start(&token).map_err(std::io::Error::other)?)
+        } else {
+            None
+        };
+        let token_preview = prompt_value(&token, true);
+        let hostname_result = run_prompt(
+            terminal,
+            language.text(" Public hostname ", " 公開網域 "),
+            saved_hostname.unwrap_or_default(),
+            Some(CloudflareGuide {
+                language,
+                page: CloudflareSetupPage::Hostname { connecting: connection.is_some() },
+                keep_saved_token,
+                copy_feedback: &mut copy_feedback,
+                inactive_value: &token_preview,
+                connection: connection.as_mut(),
+            }),
+        )
+        .await;
+        if let Some(connection) = connection {
+            connection.stop().await.map_err(std::io::Error::other)?;
+        }
+        let Some(hostname) = hostname_result? else {
+            return Ok(());
+        };
+        Some((hostname, token))
+    } else {
+        None
+    };
+    let url_changed = provider != config.tunnel_provider
+        || cloudflare_settings.as_ref().is_some_and(|(hostname, _)| {
+            config.cloudflare_hostname.as_ref() != Some(hostname)
+        });
+
+    tokio::task::spawn_blocking(move || save_tunnel_settings(provider, cloudflare_settings))
+        .await?
+        .map_err(|_| std::io::Error::other("Could not save CatDesk tunnel settings"))?;
+    let mut app = state.lock().await;
+    app.tunnel_provider = provider;
+    if url_changed {
+        app.is_returning_user = false;
+    }
+    Ok(())
 }
 
 async fn run_settings(
@@ -5905,7 +6649,8 @@ async fn run_settings(
     let mut selected_row = 0;
     let detail_mode_end = show_detail_modes.len();
     let corner_end = detail_mode_end + widget_corner_styles.len();
-    let total_rows = corner_end + 6;
+    let total_rows = corner_end + 7;
+    let mut tunnel_settings_error = None;
 
     loop {
         let (
@@ -5917,6 +6662,7 @@ async fn run_settings(
             handoff_enabled,
             mcp_slug,
             ngrok_domain,
+            tunnel_provider,
         ) = {
             let app = state.lock().await;
             (
@@ -5928,6 +6674,7 @@ async fn run_settings(
                 app.handoff_enabled,
                 app.mcp_slug.clone(),
                 app.ngrok_domain.clone(),
+                app.tunnel_provider,
             )
         };
         terminal.draw(|f| {
@@ -5941,6 +6688,8 @@ async fn run_settings(
                 handoff_enabled,
                 &mcp_slug,
                 ngrok_domain.as_deref(),
+                tunnel_provider,
+                tunnel_settings_error.as_deref(),
                 &usage_totals,
                 selected_row,
                 confirm_reset_token_billing,
@@ -6082,6 +6831,7 @@ async fn run_settings(
                                     "輸入 ngrok 固定網域（可含或不含 https://，留空可清除）：",
                                 ),
                                 &current_domain,
+                                None,
                             )
                             .await?
                             {
@@ -6097,6 +6847,12 @@ async fn run_settings(
                                 app.log("INFO", "Updated ngrok static domain".into());
                                 app.persist_state_with_log();
                             }
+                        } else if selected_row == corner_end + 6 {
+                            drop(app);
+                            tunnel_settings_error = run_tunnel_settings(terminal, state.clone(), current_ui_language)
+                                .await
+                                .err()
+                                .map(|error| error.to_string());
                         }
                     }
                     KeyCode::Char('r') => {
@@ -6131,6 +6887,8 @@ fn draw_settings(
     handoff_enabled: bool,
     mcp_slug: &str,
     ngrok_domain: Option<&str>,
+    tunnel_provider: TunnelProvider,
+    tunnel_settings_error: Option<&str>,
     usage_totals: &UsageTotals,
     selected_row: usize,
     confirm_reset_token_billing: bool,
@@ -6519,6 +7277,31 @@ fn draw_settings(
         ),
         Style::default().fg(palette.muted_fg),
     )]));
+    let tunnel_row = domain_row + 1;
+    let tunnel_selected = tunnel_row == selected_row;
+    if tunnel_selected {
+        selected_line_idx = lines.len();
+    }
+    let tunnel_style = if tunnel_selected {
+        Style::default().fg(palette.key_fg).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.primary_fg)
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " {} [{}] {}",
+                if tunnel_selected { ">" } else { " " },
+                tunnel_row + 1,
+                ui_language.text("Tunnel provider", "隧道服務"),
+            ),
+            tunnel_style,
+        ),
+        Span::styled(format!("  [{}]", tunnel_provider.label()), Style::default().fg(palette.muted_fg)),
+    ]));
+    if let Some(error) = tunnel_settings_error {
+        lines.push(Line::styled(format!("     {error}"), Style::default().fg(palette.danger_fg)));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         ui_language.text("  Token billing", "  Token 計費"),
@@ -8259,7 +9042,13 @@ fn dashboard_routed_lanes(
         pad(workspace_gap),
         dashboard_link_label("MCP", "M", Some(app.server_running), span, palette),
         Span::styled(ROUTER_TOP, frame),
-        dashboard_link_label("ngrok", "ng", app.router_tunnel_status, span, palette),
+        dashboard_link_label(
+            app.tunnel_provider.label(),
+            app.tunnel_provider.short_label(),
+            app.tunnel_status.and_then(TunnelStatus::link_status),
+            span,
+            palette,
+        ),
         pad(session_gap),
     ]);
     header.extend(centered(CHATGPT_LABEL.to_owned(), bright, id_column_width));
@@ -8393,7 +9182,13 @@ fn dashboard_topology_lines(
     let header = vec![
         pad(indent + local_width + gap),
         dashboard_link_label("MCP", "M", Some(app.server_running), span, palette),
-        dashboard_link_label("ngrok", "ng", Some(app.ngrok_running), span, palette),
+        dashboard_link_label(
+            app.tunnel_provider.label(),
+            app.tunnel_provider.short_label(),
+            Some(app.tunnel_is_running()),
+            span,
+            palette,
+        ),
     ];
     DashboardTopology {
         lines: vec![Line::from(""), Line::from(header), Line::from(axes)],
@@ -8421,7 +9216,7 @@ fn draw_ui(
         .unwrap_or_default()
         .as_millis();
 
-    let has_url = app.ngrok_url.is_some();
+    let has_url = app.public_url.is_some();
     let visible_flow_count = app
         .flows
         .iter()
@@ -8486,6 +9281,13 @@ fn draw_ui(
     let mcp_url = match (&full_mcp_url, mcp_url_is_revealed) {
         (Some(url), true) => url.clone(),
         (Some(_), false) => MCP_URL_MASK.to_string(),
+        (None, _) if app.tunnel_provider == TunnelProvider::Cloudflare => {
+            match app.tunnel_status {
+                Some(TunnelStatus::Starting) => ui_language.text("Connecting to Cloudflare…", "正在連線至 Cloudflare…"),
+                Some(TunnelStatus::Stopped) => ui_language.text("Cloudflare unavailable (see Logs)", "Cloudflare 無法連線（詳見 Logs）"),
+                _ => "--",
+            }.to_string()
+        }
         (None, _) => "--".to_string(),
     };
     let mcp_url_security_status = mcp_url_reveal_remaining.map(|remaining| {

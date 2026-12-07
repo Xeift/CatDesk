@@ -3,7 +3,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Form, Path, Query, State},
     http::{HeaderMap, Method, Response, StatusCode, header},
-    response::Json,
+    response::{IntoResponse, Json},
     routing::{any, delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -22,6 +22,7 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc::UnboundedSender};
 
+use crate::cloudflare::{PROBE_HEADER, PublicProbe};
 use crate::command_jobs::CommandJobManager;
 use crate::devtools::DevtoolsBridge;
 use crate::instruction_model::{self, Selection};
@@ -278,6 +279,31 @@ pub fn router(
         .route(&mcp_path, delete(delete_mcp))
         .route(&workspace_action_path, any(proxy_workspace_action))
         .with_state(state)
+}
+
+/// The probe has no access to tools or the real MCP URL. Unlike normal
+/// discovery, it doesn't affect dashboards, session binding or usage.
+pub(crate) fn with_cloudflare_probe(router: Router, probe: &PublicProbe) -> Router {
+    let proof = axum::http::HeaderValue::from_str(&probe.proof).expect("UUID is a header value");
+    router.route(
+        &probe.path,
+        post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+            if body["method"] != "server/discover" {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if let Err(response) = validate_modern_request(&body, &headers) {
+                return response;
+            }
+            let Ok(request) = serde_json::from_value::<JsonRpcRequest>(body) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            (
+                [("cache-control", "no-store"), (PROBE_HEADER, proof.to_str().unwrap())],
+                Json(mcp::handle_server_discover(&request, ShowDetailMode::Disable)),
+            )
+                .into_response()
+        }),
+    )
 }
 
 async fn proxy_workspace_action(
@@ -1113,8 +1139,10 @@ async fn health(State(s): State<ServerState>) -> Json<Value> {
         "workspaceCanonical": std::path::Path::new(&app.workspace_root)
             .canonicalize().unwrap_or_else(|_| std::path::PathBuf::from(&app.workspace_root))
             .to_string_lossy().to_string(),
-        "ngrokRunning": app.ngrok_running,
-        "ngrokUrl": app.ngrok_url,
+        "tunnelProvider": app.tunnel_provider,
+        "tunnelStatus": app.tunnel_status,
+        "publicUrl": app.public_url,
+        "tunnelError": app.tunnel_error,
         "router": app.workspace_router,
         "pid": std::process::id(),
     }))
@@ -1744,8 +1772,8 @@ mod tests {
         )
         .unwrap();
         app.workspace_router = true;
-        app.ngrok_running = true;
-        app.ngrok_url = Some("https://example.ngrok.app".into());
+        app.tunnel_status = Some(crate::tunnel::TunnelStatus::Running);
+        app.public_url = Some("https://example.ngrok.app".into());
         let (events, _rx) = unbounded_channel();
         let state = ServerState {
             app: Arc::new(Mutex::new(app)),
@@ -1757,14 +1785,10 @@ mod tests {
         };
         let Json(body) = health(State(state)).await;
         assert_eq!(body.get("router").and_then(Value::as_bool), Some(true));
-        assert_eq!(
-            body.get("ngrokRunning").and_then(Value::as_bool),
-            Some(true)
-        );
-        assert_eq!(
-            body.get("ngrokUrl").and_then(Value::as_str),
-            Some("https://example.ngrok.app")
-        );
+        assert_eq!(body["tunnelProvider"], "ngrok");
+        assert_eq!(body["tunnelStatus"], "running");
+        assert_eq!(body["publicUrl"], "https://example.ngrok.app");
+        assert!(body["tunnelError"].is_null());
         assert_eq!(
             body.get("pid").and_then(Value::as_u64),
             Some(std::process::id() as u64)
@@ -3550,7 +3574,7 @@ mod tests {
         )
         .expect("create router app state");
         app.workspace_router = true;
-        app.ngrok_url = Some("https://router.example".into());
+        app.public_url = Some("https://router.example".into());
         let router_slug = app.mcp_slug.clone();
         let (ui_tx, _ui_rx) = unbounded_channel();
         let server_state = ServerState {
@@ -4413,7 +4437,7 @@ async fn route_workspace_tool_call(
             app.workspace_router,
             app.port,
             app.mcp_path(),
-            app.ngrok_url.clone(),
+            app.public_url.clone(),
             app.show_detail_mode,
         )
     };
@@ -4778,7 +4802,7 @@ async fn post_mcp_inner(
         set_catdesk_as_co_author,
         handoff_enabled,
         sandbox_enabled,
-        ngrok_url,
+        public_url,
         mcp_path,
         partner_binagotchy_seed,
         app_show_detail_mode,
@@ -4792,7 +4816,7 @@ async fn post_mcp_inner(
             app.set_catdesk_as_co_author,
             app.handoff_enabled,
             app.sandbox_enabled,
-            app.ngrok_url.clone(),
+            app.public_url.clone(),
             app.mcp_path(),
             app.partner_binagotchy_seed.clone(),
             app.show_detail_mode,
@@ -4855,7 +4879,7 @@ async fn post_mcp_inner(
             &req,
             &workspace_root,
             mascot_seed,
-            ngrok_url.as_deref(),
+            public_url.as_deref(),
             mode,
             tool_mode,
             set_catdesk_as_co_author,
@@ -4899,7 +4923,7 @@ async fn post_mcp_inner(
             }
             attach_catdesk_instruction_actions(
                 &mut resp.result,
-                ngrok_url.as_deref(),
+                public_url.as_deref(),
                 &mcp_path,
                 mascot_seed,
                 partner_binagotchy_seed.as_deref(),

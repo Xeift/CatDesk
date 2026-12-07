@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
 use crate::mascot::{self, MascotPack};
+use crate::tunnel::{TunnelProvider, TunnelStatus, TunnelTask};
 use crate::token_pricing::{
     self, LEGACY_USAGE_BUCKET, ModelRate, UNPRICED_USAGE_BUCKET, UsageEstimate,
 };
@@ -412,6 +413,10 @@ pub struct AppConfig {
     pub mcp_slug: Option<String>,
     pub ngrok_domain: Option<String>,
     #[serde(default)]
+    pub(crate) tunnel_provider: TunnelProvider,
+    pub(crate) cloudflare_hostname: Option<String>,
+    pub(crate) cloudflare_tunnel_token: Option<String>,
+    #[serde(default)]
     pub last_started_version: Option<String>,
     #[serde(default)]
     pub chatgpt_connector_revision: Option<u32>,
@@ -452,6 +457,9 @@ impl Default for AppConfig {
             ngrok_authtoken: None,
             mcp_slug: None,
             ngrok_domain: None,
+            tunnel_provider: TunnelProvider::Ngrok,
+            cloudflare_hostname: None,
+            cloudflare_tunnel_token: None,
             last_started_version: None,
             chatgpt_connector_revision: None,
             agents_path_mode: AgentsPathMode::Default,
@@ -502,9 +510,20 @@ impl AppConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let mut config = toml::from_str::<Self>(&text).map_err(std::io::Error::other)?;
-        let migration =
-            toml::from_str::<UsageConfigMigration>(&text).map_err(std::io::Error::other)?;
+        // TOML's full error includes source text, which can include tunnel credentials.
+        let invalid_toml = |error: toml::de::Error| {
+            let location = error.span().map_or_else(String::new, |span| {
+                let line = text.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                format!(" (line {line})")
+            });
+            std::io::Error::other(format!("Invalid CatDesk config.toml{location}"))
+        };
+        let mut config = toml::from_str::<Self>(&text).map_err(&invalid_toml)?;
+        let migration = toml::from_str::<UsageConfigMigration>(&text).map_err(invalid_toml)?;
 
         match (migration.usage_totals, migration.usage_by_model) {
             (Some(_), Some(_)) => Err(std::io::Error::other(
@@ -692,7 +711,7 @@ impl ToolMode {
     }
 }
 
-/// Shared application state across server, ngrok, and TUI.
+/// Shared application state across the server, public tunnel, and TUI.
 pub struct AppState {
     pub mode: Mode,
     pub tool_mode: ToolMode,
@@ -704,8 +723,10 @@ pub struct AppState {
     pub chatgpt_connector_refresh_required: bool,
     pub chatgpt_connector_revision: Option<u32>,
     pub server_running: bool,
-    pub ngrok_running: bool,
-    pub ngrok_url: Option<String>,
+    pub(crate) tunnel_provider: TunnelProvider,
+    pub(crate) tunnel_status: Option<TunnelStatus>,
+    pub(crate) public_url: Option<String>,
+    pub(crate) tunnel_error: Option<String>,
     pub remote_connected: bool,
     pub last_remote_activity_ms: Option<u128>,
     pub devtools_running: bool,
@@ -714,7 +735,6 @@ pub struct AppState {
     pub workspace_worker: bool,
     pub workspace_router: bool,
     pub(crate) dashboard_routing: Option<crate::workspace_router::DashboardRouting>,
-    pub(crate) router_tunnel_status: Option<bool>,
     pub mascot_seed: u64,
     pub partner_binagotchy_seed: Option<String>,
     pub set_catdesk_as_co_author: bool,
@@ -737,7 +757,7 @@ pub struct AppState {
     pub command_jobs: CommandJobManager,
     config_path: PathBuf,
     pub server_handle: Option<tokio::task::JoinHandle<()>>,
-    pub ngrok_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) tunnel_task: Option<TunnelTask>,
     pub remote_browser_child: Option<tokio::process::Child>,
     pub devtools_child: Option<tokio::process::Child>,
     pub router_client_guard: Option<crate::workspace_router::RouterClientGuard>,
@@ -812,6 +832,19 @@ pub fn load_ngrok_domain() -> std::io::Result<Option<String>> {
 
 pub fn save_ngrok_domain(domain: &str) -> std::io::Result<PathBuf> {
     update_app_config(|config| config.ngrok_domain = Some(domain.to_string()))
+}
+
+pub(crate) fn save_tunnel_settings(
+    provider: TunnelProvider,
+    cloudflare: Option<(String, String)>,
+) -> std::io::Result<PathBuf> {
+    update_app_config(|config| {
+        config.tunnel_provider = provider;
+        if let Some((hostname, token)) = cloudflare {
+            config.cloudflare_hostname = Some(hostname);
+            config.cloudflare_tunnel_token = Some(token);
+        }
+    })
 }
 
 pub fn save_agents_path_mode(mode: AgentsPathMode) -> std::io::Result<PathBuf> {
@@ -1036,7 +1069,13 @@ impl AppState {
         if partner_binagotchy_seed.is_none() {
             mascot::archive_startup_mascot(mascot_seed)?;
         }
-        let is_returning_user = config.mcp_slug.is_some() && config.ngrok_domain.is_some();
+        let tunnel_configured = match config.tunnel_provider {
+            TunnelProvider::Ngrok => config.ngrok_domain.is_some(),
+            TunnelProvider::Cloudflare => {
+                config.cloudflare_hostname.is_some() && config.cloudflare_tunnel_token.is_some()
+            }
+        };
+        let is_returning_user = config.mcp_slug.is_some() && tunnel_configured;
         let stored_connector_revision = config.chatgpt_connector_revision;
         let chatgpt_connector_refresh_required = is_returning_user
             && stored_connector_revision.unwrap_or(0) < CURRENT_CHATGPT_CONNECTOR_REVISION;
@@ -1062,8 +1101,10 @@ impl AppState {
             chatgpt_connector_refresh_required,
             chatgpt_connector_revision,
             server_running: false,
-            ngrok_running: false,
-            ngrok_url: None,
+            tunnel_provider: config.tunnel_provider,
+            tunnel_status: None,
+            public_url: None,
+            tunnel_error: None,
             remote_connected: false,
             last_remote_activity_ms: None,
             devtools_running: false,
@@ -1078,7 +1119,6 @@ impl AppState {
             workspace_worker: false,
             workspace_router: false,
             dashboard_routing: None,
-            router_tunnel_status: None,
             detected_browsers: Vec::new(),
             selected_browser: config.selected_browser,
             logs: Vec::new(),
@@ -1095,7 +1135,7 @@ impl AppState {
             command_jobs: CommandJobManager::new(),
             config_path,
             server_handle: None,
-            ngrok_task: None,
+            tunnel_task: None,
             remote_browser_child: None,
             devtools_child: None,
             router_client_guard: None,
@@ -1107,8 +1147,12 @@ impl AppState {
         format!("/{}/mcp", self.mcp_slug)
     }
 
+    pub(crate) fn tunnel_is_running(&self) -> bool {
+        self.tunnel_status == Some(TunnelStatus::Running)
+    }
+
     pub fn public_mcp_url(&self) -> Option<String> {
-        self.ngrok_url
+        self.public_url
             .as_ref()
             .map(|url| format!("{url}{}", self.mcp_path()))
     }
@@ -2114,6 +2158,40 @@ toolCallCount = 1
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn tunnel_provider_defaults_to_ngrok_and_cloudflare_settings_round_trip() {
+        let root = std::env::temp_dir().join(format!("catdesk-tunnel-config-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, "ngrokAuthtoken = 'test-ngrok'\nngrokDomain = 'my.ngrok.example'\n").unwrap();
+
+        let mut config = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(config.tunnel_provider, TunnelProvider::Ngrok);
+        assert!(config.cloudflare_hostname.is_none());
+        assert!(config.cloudflare_tunnel_token.is_none());
+        config.tunnel_provider = TunnelProvider::Cloudflare;
+        config.cloudflare_hostname = Some("catdesk.example.com".into());
+        config.cloudflare_tunnel_token = Some("test-cloudflare-token".into());
+        config.save_to_path(&path).unwrap();
+
+        let config = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(config.tunnel_provider, TunnelProvider::Cloudflare);
+        assert_eq!(config.cloudflare_hostname.as_deref(), Some("catdesk.example.com"));
+        assert_eq!(config.cloudflare_tunnel_token.as_deref(), Some("test-cloudflare-token"));
+        assert_eq!(config.ngrok_authtoken.as_deref(), Some("test-ngrok"));
+        assert_eq!(config.ngrok_domain.as_deref(), Some("my.ngrok.example"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        fs::write(&path, "cloudflareTunnelToken = ['test-cloudflare-token']\n").unwrap();
+        let error = AppConfig::load_from_path(&path).err().unwrap().to_string();
+        assert_eq!(error, "Invalid CatDesk config.toml (line 1)");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

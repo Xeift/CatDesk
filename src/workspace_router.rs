@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::instruction_model::{Environment, InstructionReport};
 use crate::state::user_home_dir;
+use crate::tunnel::{TunnelProvider, TunnelStatus};
 
 pub const ROUTER_PORT: u16 = 3200;
 pub const WORKER_PORT_START: u16 = 3201;
@@ -996,27 +997,38 @@ pub fn session_id_from_request(body: &Value) -> Option<&str> {
         .filter(|session| !session.is_empty())
 }
 
-pub async fn router_is_running(mcp_slug: &str) -> bool {
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RouterHealth {
+    name: String,
+    router: bool,
+    pub(crate) tunnel_provider: TunnelProvider,
+    pub(crate) tunnel_status: TunnelStatus,
+    pub(crate) public_url: Option<String>,
+    pub(crate) tunnel_error: Option<String>,
+}
+
+pub(crate) async fn router_health(mcp_slug: &str) -> Option<RouterHealth> {
     if mcp_slug.trim().is_empty() {
-        return false;
+        return None;
     }
     let url = format!("http://127.0.0.1:{ROUTER_PORT}/{mcp_slug}");
-    let Ok(response) = reqwest::Client::new()
+    let health: RouterHealth = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?
         .get(url)
         .timeout(Duration::from_millis(500))
         .send()
         .await
-    else {
-        return false;
-    };
-    if !response.status().is_success() {
-        return false;
-    }
-    response.json::<Value>().await.ok().is_some_and(|value| {
-        value.get("name").and_then(Value::as_str) == Some("CatDesk")
-            && value.get("router").and_then(Value::as_bool) == Some(true)
-            && value.get("ngrokRunning").and_then(Value::as_bool) == Some(true)
-    })
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    (health.name == "CatDesk" && health.router).then_some(health)
 }
 
 #[cfg(test)]
