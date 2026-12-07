@@ -91,6 +91,25 @@ pub struct TuiMascotCell {
 #[derive(Clone)]
 pub struct TuiMascotFrame {
     pub rows: Vec<Vec<TuiMascotCell>>,
+    pixel_height: u32,
+}
+
+impl TuiMascotFrame {
+    fn pixel(&self, x: u64, y: u64) -> Rgba<u8> {
+        let transparent = Rgba([0, 0, 0, 0]);
+        if y >= u64::from(self.pixel_height) {
+            return transparent;
+        }
+        let Some(cell) = self.rows.get(y as usize / 2).and_then(|row| row.get(x as usize)) else {
+            return transparent;
+        };
+        let rgb = match (cell.glyph, y % 2) {
+            ('█', _) | ('▀', 0) | ('▄', 1) => cell.fg,
+            ('▀', 1) => cell.bg,
+            _ => None,
+        };
+        rgb.map_or(transparent, |(r, g, b)| Rgba([r, g, b, 255]))
+    }
 }
 
 #[derive(Clone)]
@@ -369,6 +388,54 @@ pub fn render_tui_lines(frame: &TuiMascotFrame, area_height: u16) -> Vec<Line<'s
         lines.push(Line::from(""));
     }
     lines
+}
+
+/// Fit the mascot in pixel space (two source pixels per terminal row).
+pub(crate) fn render_tui_lines_fitting(
+    frame: &TuiMascotFrame,
+    area_width: u16,
+    area_height: u16,
+) -> Vec<Line<'static>> {
+    let width = u64::from(area_width);
+    let height = 2 * u64::from(area_height);
+    let source_height = u64::from(frame.pixel_height);
+    let source_width = frame.rows.first().map_or(0, |row| row.len() as u64);
+    if width == 0 || height == 0 || source_width == 0 || source_height == 0 {
+        return Vec::new();
+    }
+    if source_width <= width && source_height <= height {
+        return render_tui_lines(frame, area_height);
+    }
+
+    // Use the tighter of the two scale factors for both axes, rounding only
+    // after choosing the scale. The unused half of an odd row is transparent.
+    let (target_width, target_height) = if width * source_height <= height * source_width {
+        (width, ((source_height * width + source_width / 2) / source_width).max(1))
+    } else {
+        (((source_width * height + source_height / 2) / source_height).max(1), height)
+    };
+    let nearest_center = |pixel: u64, target: u64, source: u64| {
+        ((2 * pixel + 1) * source) / (2 * target)
+    };
+    let sample_row = |y| nearest_center(y, target_height, source_height);
+    let rows = (0..target_height)
+        .step_by(2)
+        .map(|y| {
+            (0..target_width)
+                .map(|x| {
+                    let sx = nearest_center(x, target_width, source_width);
+                    let top = frame.pixel(sx, sample_row(y));
+                    let bottom = if y + 1 < target_height {
+                        frame.pixel(sx, sample_row(y + 1))
+                    } else {
+                        Rgba([0, 0, 0, 0])
+                    };
+                    build_tui_cell(top, bottom)
+                })
+                .collect()
+        })
+        .collect();
+    render_tui_lines(&TuiMascotFrame { rows, pixel_height: target_height as u32 }, area_height)
 }
 
 fn mascot_source_frames(seed: u64) -> Vec<RgbaImage> {
@@ -1432,7 +1499,7 @@ fn build_tui_frame(frame: &RgbaImage) -> TuiMascotFrame {
         y += 2;
     }
 
-    TuiMascotFrame { rows }
+    TuiMascotFrame { rows, pixel_height: height }
 }
 
 fn build_tui_cell(top: image::Rgba<u8>, bottom: image::Rgba<u8>) -> TuiMascotCell {
@@ -1483,6 +1550,63 @@ mod tests {
         save_archived_binagotchy_folder_from_roots,
     };
     use crate::binagotchy_gen;
+
+    fn render_mascot_sample(
+        image: &image::RgbaImage,
+        xs: &[u32],
+        ys: &[u32],
+        area_height: u16,
+    ) -> Vec<ratatui::text::Line<'static>> {
+        let expected = image::RgbaImage::from_fn(xs.len() as u32, ys.len() as u32, |x, y| {
+            *image.get_pixel(xs[x as usize], ys[y as usize])
+        });
+        super::render_tui_lines(&super::build_tui_frame(&expected), area_height)
+    }
+
+    fn striped_test_mascot(width: u32, height: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(y * 10) as u8, (x * 10) as u8, 20, if x == y { 0 } else { 255 }])
+        })
+    }
+
+    #[test]
+    fn width_driven_fit_samples_pixels_and_rounds_an_odd_height() {
+        let image = striped_test_mascot(9, 5);
+        let frame = super::build_tui_frame(&image);
+        // 5/9 scales the real 5-pixel height to 3, not the 3 half-block rows to 1.
+        let fitted = super::render_tui_lines_fitting(&frame, 5, 5);
+        assert_eq!(fitted, render_mascot_sample(&image, &[0, 2, 4, 6, 8], &[0, 2, 4], 5));
+        let last_art_row = fitted.iter().rfind(|line| line.width() > 0).unwrap();
+        assert!(last_art_row.spans.iter().all(|span| span.content != "▄" && span.style.bg.is_none()));
+    }
+
+    #[test]
+    fn height_driven_fit_uses_exact_source_height_and_limits_width() {
+        let image = striped_test_mascot(10, 9);
+        let frame = super::build_tui_frame(&image);
+        // 4/9 scales width to 4; rounding the packed source, five rows, would give a different scale.
+        let fitted = super::render_tui_lines_fitting(&frame, 10, 2);
+        assert_eq!(fitted, render_mascot_sample(&image, &[1, 3, 6, 8], &[1, 3, 5, 7], 2));
+
+        let image = striped_test_mascot(11, 9);
+        let frame = super::build_tui_frame(&image);
+        // 11 × 4/9 rounds to five columns; it must not be rounded down to four.
+        let fitted = super::render_tui_lines_fitting(&frame, 11, 2);
+        assert_eq!(fitted, render_mascot_sample(&image, &[1, 3, 5, 7, 9], &[1, 3, 5, 7], 2));
+    }
+
+    #[test]
+    fn fitting_never_changes_the_source_or_upscales_it() {
+        let image = striped_test_mascot(7, 5);
+        let frame = super::build_tui_frame(&image);
+        let original = super::render_tui_lines(&frame, 6);
+        let shrunk = super::render_tui_lines_fitting(&frame, 3, 2);
+        assert_eq!(shrunk, render_mascot_sample(&image, &[1, 3, 5], &[1, 3], 2));
+        assert_eq!(super::render_tui_lines_fitting(&frame, 12, 6), original);
+        assert_eq!(super::render_tui_lines_fitting(&frame, 7, 3), super::render_tui_lines(&frame, 3));
+        assert!(super::render_tui_lines_fitting(&frame, 12, 0).is_empty());
+        assert!(super::render_tui_lines_fitting(&frame, 0, 4).is_empty());
+    }
 
     #[test]
     fn widget_mascot_outline_is_non_empty_and_in_bounds() {

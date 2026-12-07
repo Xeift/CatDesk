@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::browser::DetectedBrowser;
 use crate::command_jobs::CommandJobManager;
+use crate::dashboard_layout::DashboardPreference;
 use crate::mascot::{self, MascotPack};
 use crate::tunnel::{TunnelProvider, TunnelStatus, TunnelTask};
 use crate::token_pricing::{
@@ -406,6 +407,13 @@ pub fn save_widget_corner_style(style: WidgetCornerStyle) -> std::io::Result<Pat
     update_app_config(|config| config.widget_corner_style = style)
 }
 
+pub(crate) fn save_dashboard_layout(layout: Option<DashboardPreference>) -> std::io::Result<PathBuf> {
+    if layout.as_ref().is_some_and(|layout| !layout.is_valid()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid dashboard layout"));
+    }
+    update_app_config(|config| config.dashboard_layout = layout)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -428,6 +436,8 @@ pub struct AppConfig {
     pub show_detail_mode: ShowDetailMode,
     #[serde(default)]
     pub widget_corner_style: WidgetCornerStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dashboard_layout: Option<DashboardPreference>,
     #[serde(default)]
     pub macos_terminal_profile: Option<bool>,
     #[serde(default)]
@@ -466,6 +476,7 @@ impl Default for AppConfig {
             token_stats_layout: TokenStatsLayout::Right,
             show_detail_mode: ShowDetailMode::Expanded,
             widget_corner_style: WidgetCornerStyle::Rounded,
+            dashboard_layout: None,
             macos_terminal_profile: None,
             ui_language: UiLanguage::English,
             partner_binagotchy_seed: None,
@@ -481,6 +492,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     fn normalized(mut self) -> Self {
+        self.dashboard_layout = self.dashboard_layout.filter(DashboardPreference::is_valid);
         self.ngrok_authtoken = self
             .ngrok_authtoken
             .take()
@@ -2284,6 +2296,30 @@ toolCallCount = 1
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_dir(workspace);
+    }
+
+    #[test]
+    fn app_config_round_trips_dashboard_layout_without_default_entries() {
+        let dir = std::env::temp_dir().join(format!("catdesk-dashboard-config-{}", Uuid::new_v4()));
+        let path = dir.join("config.toml");
+        let mut config = AppConfig {
+            ngrok_domain: Some("fixture.example.com".to_string()),
+            ..AppConfig::default()
+        };
+        config.save_to_path(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("dashboardLayout"));
+
+        let layout = DashboardPreference::Tiled(crate::dashboard_layout::DashboardLayout::stacked());
+        config.dashboard_layout = Some(layout.clone());
+        config.save_to_path(&path).unwrap();
+        let reloaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.dashboard_layout, Some(layout));
+        assert_eq!(reloaded.ngrok_domain, config.ngrok_domain);
+
+        config.dashboard_layout = None;
+        config.save_to_path(&path).unwrap();
+        assert!(AppConfig::load_from_path(&path).unwrap().dashboard_layout.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

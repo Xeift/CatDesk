@@ -185,6 +185,12 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   </tr>
 </table>
 
+# Dashboard layout
+
+Press `l` on the running dashboard to edit **Status**, **Router**, **Logs**, and **Binagotchy** (when visible) without changing their current positions. Drag a title to the center of another panel to swap them, or to one of its edges to dock there. Drag a divider to resize the adjacent panels, including the divider between Status and Binagotchy in the default layout. Click `[×]` by a panel title to hide it, or press `a` to add a hidden panel back.
+
+Press `l` again to save the layout for future launches, `Esc` to discard your changes, or `r` to restore the default layout in the editor. If the terminal becomes too small, CatDesk temporarily uses its default layout without overwriting your saved one.
+
 # Cloudflare Tunnel
 
 1. Quit any other CatDesk workspaces. Add your domain to Cloudflare and install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the computer running CatDesk. Make sure `cloudflared` is on `PATH`.

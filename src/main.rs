@@ -4,6 +4,7 @@ mod change_tracking;
 mod cloudflare;
 mod command;
 mod command_jobs;
+mod dashboard_layout;
 mod devtools;
 mod file_lock;
 mod handoff;
@@ -28,12 +29,13 @@ use crossterm::{
     ExecutableCommand,
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use dashboard_layout::{DashboardGeometry, DashboardLayout, DashboardPreference, Divider, Dock, Panel, SplitAxis};
 use devtools::DevtoolsBridge;
-use mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines};
+use mascot::{TUI_MASCOT_BLOCK_HEIGHT, TUI_MASCOT_BLOCK_WIDTH, render_tui_lines_fitting};
 use palette::{Palette, TUI_PALETTE};
 use ratatui::{
     prelude::*,
@@ -45,7 +47,7 @@ use state::{
     ToolMode, UiLanguage, UsageSummary, UsageTotals, WidgetCornerStyle, app_config_path, flow_anim_lit_count,
     load_app_config, load_macos_terminal_profile, load_ngrok_authtoken, load_ngrok_domain,
     local_now, save_macos_terminal_profile, save_ngrok_authtoken, save_ngrok_domain,
-    save_tunnel_settings, save_widget_corner_style, user_home_dir,
+    save_dashboard_layout, save_tunnel_settings, save_widget_corner_style, user_home_dir,
 };
 use std::collections::HashMap;
 use std::io::{Write, stdout};
@@ -62,6 +64,7 @@ const FLOW_ROW_CELLS: usize = FLOW_ANIM_CELLS;
 const REMOTE_CONNECT_UI_GRACE_MS: u128 = 8_000;
 const UI_POLL_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 const WORKSPACE_SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const LAYOUT_HANDLE_PULSE_MS: u128 = 500;
 const MCP_URL_REVEAL_DURATION: Duration = Duration::from_secs(10);
 const MCP_URL_MASK: &str = "https://▓▓▓▓▓▓▓▓/▓▓▓▓▓▓▓▓/mcp";
 const MCP_PATH_MASK: &str = "/▓▓▓▓▓▓▓▓/mcp";
@@ -4193,6 +4196,383 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_layout_dividers_match_borders_until_hovered_or_dragged() {
+        use super::{DashboardEditor, DashboardView, MouseButton, MouseEvent, MouseEventKind};
+        use crate::dashboard_layout::{DashboardLayout, DashboardPreference, SplitAxis};
+        use ratatui::style::Color;
+
+        fn colors(
+            view: &DashboardView, editor: &DashboardEditor, cells: &[(u16, u16)],
+        ) -> Vec<Option<Color>> {
+            let mut terminal = Terminal::new(TestBackend::new(122, 42)).unwrap();
+            terminal.draw(|frame| {
+                super::draw_layout_editor_handles(
+                    frame, view, editor, UiLanguage::English, std::time::Instant::now(),
+                );
+            }).unwrap();
+            let buffer = terminal.backend().buffer();
+            cells.iter().map(|&cell| buffer[cell].style().fg).collect()
+        }
+        let area = Rect::new(0, 0, 122, 39);
+        let mouse = |kind, point: (u16, u16)| MouseEvent {
+            kind, column: point.0, row: point.1, modifiers: KeyModifiers::NONE,
+        };
+        let idle = Some(super::TUI_PALETTE.border_fg);
+        let active = Some(super::TUI_PALETTE.selection_fg);
+
+        let mut editor = DashboardEditor::default();
+        let mut view = DashboardView::place(area, true, None, Some(&editor));
+        view.set_classic_handles(Rect::new(0, 0, 80, 24), Rect::new(0, 24, 122, 15), Some(12));
+        view.set_attached_mascot_handle(Rect::new(80, 0, 42, 24), 122);
+        let classic = view.classic.as_ref().unwrap().divider;
+        let attached = view.attached_divider.as_ref().unwrap().area;
+        let a = (attached.x, attached.y + 2);
+        let b = (classic.x + 5, classic.y);
+        assert_eq!(colors(&view, &editor, &[a,b]), [idle, idle]);
+        editor.mouse(&view, mouse(MouseEventKind::Moved, a));
+        assert_eq!(colors(&view, &editor, &[a,b]), [active, idle]);
+        editor.mouse(&view, mouse(MouseEventKind::Down(MouseButton::Left), a));
+        editor.mouse(&view, mouse(MouseEventKind::Drag(MouseButton::Left), b));
+        assert_eq!(colors(&view, &editor, &[a,b]), [active, idle]);
+
+        let mut editor = DashboardEditor {
+            draft: Some(DashboardPreference::Tiled(DashboardLayout::default())),
+            ..DashboardEditor::default()
+        };
+        let view = DashboardView::place(area, true, None, Some(&editor));
+        let dividers = &view.tiled.as_ref().unwrap().1.dividers;
+        let old = dividers.iter().find(|d| d.axis == SplitAxis::Horizontal).unwrap();
+        let a = (old.area.x, old.area.y + 2);
+        let other = dividers.iter().find(|d| !d.same_split(old)).unwrap();
+        let b = (other.area.x + 5, other.area.y);
+        assert_eq!(colors(&view, &editor, &[a,b]), [idle, idle]);
+        editor.mouse(&view, mouse(MouseEventKind::Down(MouseButton::Left), a));
+        editor.mouse(&view, mouse(MouseEventKind::Drag(MouseButton::Left), (a.0 + 6, a.1)));
+        let moved = DashboardView::place(area, true, None, Some(&editor));
+        let new = moved.tiled.as_ref().unwrap().1.dividers.iter().find(|d| d.same_split(old)).unwrap();
+        assert_ne!(new.area.x, old.area.x);
+        assert_eq!(colors(&moved, &editor, &[(new.area.x, a.1), b]), [active, idle]);
+    }
+
+    #[test]
+    fn dashboard_layout_title_frames_pulse_only_until_the_first_title_drag() {
+        use super::{DashboardEditor, DashboardView, MouseButton, MouseEvent, MouseEventKind};
+        use crate::dashboard_layout::{DashboardLayout, DashboardPreference, Panel};
+        use std::time::{Duration, Instant};
+
+        fn sample(
+            editor: &DashboardEditor, view: &DashboardView, now: Instant, panel: Rect,
+        ) -> (String, ratatui::style::Style, ratatui::style::Style) {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| {
+                super::draw_layout_editor_handles(frame, view, editor, UiLanguage::English, now);
+            }).unwrap();
+            let buffer = terminal.backend().buffer();
+            (
+                terminal_buffer_text(&terminal),
+                buffer[(panel.x + 1, panel.y)].style(),
+                buffer[(panel.x + 3, panel.y)].style(),
+            )
+        }
+
+        let now = Instant::now();
+        let next_phase = now + Duration::from_millis(super::LAYOUT_HANDLE_PULSE_MS as u64);
+        let mut editor = DashboardEditor {
+            draft: Some(DashboardPreference::Tiled(DashboardLayout::default())),
+            title_hint_started_at: Some(now),
+            ..DashboardEditor::default()
+        };
+        let view = DashboardView::place(Rect::new(0, 0, 100, 30), true, None, Some(&editor));
+        let log = view.panel(Panel::Logs).unwrap();
+        let (bright, bright_border, bright_text) = sample(&editor, &view, now, log);
+        let (dim, steady_border, steady_text) = sample(&editor, &view, next_phase, log);
+        for title in ["[ Status ]", "[ Router ]", "[ Logs ]"] {
+            assert!(bright.contains(title), "{bright}");
+            assert!(dim.contains(title), "{dim}");
+        }
+        assert_eq!(bright, dim, "the titles never disappear");
+        assert_ne!(bright_border, steady_border);
+        assert_eq!(bright_text, steady_text);
+
+        let mouse = |kind, column, row| MouseEvent {
+            kind, column, row, modifiers: KeyModifiers::NONE,
+        };
+        let before = MouseEventKind::Down(MouseButton::Left);
+        let movement = MouseEventKind::Drag(MouseButton::Left);
+        let after = MouseEventKind::Up(MouseButton::Left);
+        let divider = view.tiled.as_ref().unwrap().1.dividers[0].area;
+        assert!(!editor.mouse(&view, mouse(before, divider.x, divider.y)));
+        assert!(!editor.mouse(&view, mouse(movement, divider.x, divider.y - 1)));
+        assert!(!editor.mouse(&view, mouse(after, divider.x, divider.y - 1)));
+        assert!(editor.title_hint_started_at.is_some(), "resizing is not a title drag");
+
+        assert!(!editor.mouse(&view, mouse(before, log.x + 2, log.y)));
+        assert!(editor.title_hint_started_at.is_some(), "a click is not a drag");
+        assert!(editor.mouse(&view, mouse(movement, log.x + 3, log.y)));
+        editor.mouse(&view, mouse(after, log.x + 3, log.y));
+        assert!(editor.title_hint_started_at.is_none());
+        assert_eq!(sample(&editor, &view, now, log).1, steady_border);
+        assert_eq!(sample(&editor, &view, next_phase, log).1, steady_border);
+    }
+
+    #[test]
+    fn dashboard_layout_editor_docks_resizes_and_keeps_a_draft() {
+        use super::{DashboardEditor, DashboardView, MouseButton, MouseEvent, MouseEventKind};
+        use crate::dashboard_layout::{Panel, SplitAxis};
+        let area = Rect::new(0, 0, 122, 39);
+        let mut editor = DashboardEditor::default();
+        let mouse = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+
+        let mut original = DashboardView::place(area, true, None, Some(&editor));
+        original.set_classic_handles(
+            Rect::new(0, 0, 122, 24), Rect::new(0, 24, 122, 15), Some(12),
+        );
+        assert!(original.tiled.is_none());
+        let geometry = original.editable_geometry().unwrap();
+        let log = geometry.panel(Panel::Logs).unwrap();
+        let status = geometry.panel(Panel::Status).unwrap();
+        let title = (log.x + 3, log.y);
+        let dock = (status.right() - 1, status.y + status.height / 2);
+        editor.mouse(&original, mouse(MouseEventKind::Down(MouseButton::Left), title.0, title.1));
+        editor.mouse(&original, mouse(MouseEventKind::Drag(MouseButton::Left), dock.0, dock.1));
+        assert!(editor.draft.is_none(), "moving is only committed on release");
+        editor.mouse(&original, mouse(MouseEventKind::Up(MouseButton::Left), dock.0, dock.1));
+
+        let moved = DashboardView::place(area, true, None, Some(&editor));
+        let status = moved.panel(Panel::Status).unwrap();
+        let logs = moved.panel(Panel::Logs).unwrap();
+        assert_eq!(status.y, logs.y);
+        assert!(status.right() < logs.x);
+
+        let moved_layout = editor.draft.clone().unwrap();
+        let divider = moved.tiled.as_ref().unwrap().1.dividers.iter()
+            .find(|divider| divider.axis == SplitAxis::Horizontal).unwrap().area;
+        let delta = 7;
+        editor.mouse(&moved, mouse(MouseEventKind::Down(MouseButton::Left), divider.x, divider.y + 2));
+        editor.mouse(&moved, mouse(MouseEventKind::Drag(MouseButton::Left), divider.x + delta, divider.y + 2));
+        let resized = DashboardView::place(area, true, None, Some(&editor));
+        assert_eq!(resized.panel(Panel::Status).unwrap().width, status.width + delta);
+
+        editor.cancel_drag();
+        assert_eq!(editor.draft, Some(moved_layout));
+        editor.mouse(&moved, mouse(MouseEventKind::Down(MouseButton::Left), divider.x, divider.y + 2));
+        editor.mouse(&moved, mouse(MouseEventKind::Up(MouseButton::Left), divider.x + delta, divider.y + 2));
+        let resized = DashboardView::place(area, true, None, Some(&editor));
+        assert_eq!(resized.panel(Panel::Status).unwrap().width, status.width + delta);
+        assert_eq!(original.editable_geometry().unwrap().panel(Panel::Logs), Some(log));
+    }
+
+    #[test]
+    fn dashboard_layout_renders_saved_panels_and_falls_back_when_small() {
+        use super::{DashboardEditor, DashboardPresentation, DashboardView};
+        use crate::dashboard_layout::{DashboardLayout, DashboardPreference, Dock, Panel};
+        let workspace = std::env::temp_dir().join(format!("catdesk-layout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(
+            3200, workspace.to_string_lossy().into_owned(), workspace.join("config.toml")
+        ).unwrap();
+        app.is_returning_user = true;
+        app.workspace_worker = true;
+        app.ui_language = UiLanguage::English;
+        app.log("INFO", "Fixture log".into());
+
+        let mut saved = DashboardLayout::default();
+        assert!(saved.dock(Panel::Logs, Panel::Router, Dock::Center));
+        let saved = DashboardPreference::Tiled(saved);
+        let original = saved.clone();
+        let render = |width, height, saved, editor| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut logs = None;
+            let mut view = DashboardView::default();
+            terminal.draw(|frame| {
+                draw_ui(
+                    frame, &app, 0, true, &mut logs, None, None, false, &HashMap::new(),
+                    &mut UsageAnimationState::default(),
+                    Some(DashboardPresentation { saved, editor, view: &mut view }),
+                );
+            }).unwrap();
+            (terminal_buffer_text(&terminal), view, logs.unwrap())
+        };
+        let (full, view, log_view) = render(122, 42, Some(&saved), None);
+        let status = view.panel(Panel::Status).unwrap();
+        let logs = view.panel(Panel::Logs).unwrap();
+        let router = view.panel(Panel::Router).unwrap();
+        assert_eq!(status.y, logs.y, "{full}");
+        assert_eq!(log_view.area, logs);
+        assert!(log_view.log_id_at(logs.x + 1, logs.y + 1).is_some());
+        assert!(log_view.log_id_at(status.x + 1, logs.y + 1).is_none());
+        assert!(router.y > status.y, "{full}");
+        assert!(full.contains("Fixture log") && full.contains("Router"), "{full}");
+        assert!(full.lines().nth(40).unwrap().contains("[l]"), "{full}");
+
+        let (classic_before, normal_view, normal_logs) = render(122, 42, None, None);
+        let open_editor = DashboardEditor::default();
+        let (classic_edit, classic_view, classic_logs) = render(122, 42, None, Some(&open_editor));
+        assert!(classic_view.tiled.is_none(), "{classic_edit}");
+        assert_eq!(normal_view.status, classic_view.status);
+        assert_eq!(normal_logs.area, classic_logs.area);
+        let classic = classic_view.classic.as_ref().unwrap();
+        let router_grip = classic.geometry.panel(Panel::Router).unwrap();
+        let status_frame = classic.geometry.panel(Panel::Status).unwrap();
+        let mascot_grip = classic_view.editable_geometry().unwrap().panel(Panel::Mascot).unwrap();
+        assert!(classic_view.panel(Panel::Mascot).is_none(), "entering edit must not move Binagotchy");
+        let width = usize::from(status_frame.right());
+        for (area, title) in [
+            (status_frame, "[ Status ]"),
+            (router_grip, "[ Router ]"),
+            (classic_logs.area, "[ Logs ]"),
+            (mascot_grip, "[ Binagotchy ]"),
+        ] {
+            let title_row = classic_edit.lines().nth(usize::from(area.y)).unwrap();
+            assert_eq!(
+                title_row.find(title).map(|byte| terminal_cell_width(&title_row[..byte])),
+                Some(usize::from(area.x + 1)),
+                "{classic_edit}",
+            );
+        }
+        for (row, (before, edited)) in classic_before.lines().zip(classic_edit.lines()).enumerate() {
+            if row >= usize::from(classic_view.body.bottom())
+                || [status_frame.y, router_grip.y, classic_logs.area.y].contains(&(row as u16))
+            {
+                continue;
+            }
+            // The mascot can animate, but neither panel nor graph may move on entry.
+            let width = if row < usize::from(classic_logs.area.y) { width } else { 122 };
+            assert_eq!(
+                before.chars().take(width).collect::<String>(),
+                edited.chars().take(width).collect::<String>(),
+                "row {row}:\n{classic_before}\n{classic_edit}",
+            );
+        }
+        let mouse = |kind, row| super::MouseEvent {
+            kind, column: classic.divider.x + 5, row, modifiers: KeyModifiers::NONE,
+        };
+        let mut classic_editor = DashboardEditor::default();
+        classic_editor.mouse(&classic_view, mouse(super::MouseEventKind::Down(super::MouseButton::Left), classic.divider.y));
+        classic_editor.mouse(&classic_view, mouse(super::MouseEventKind::Up(super::MouseButton::Left), classic.divider.y - 4));
+        assert!(matches!(classic_editor.draft, Some(DashboardPreference::Classic { .. })));
+        let (_, resized_view, resized_logs) = render(122, 42, None, Some(&classic_editor));
+        assert!(resized_view.tiled.is_none());
+        assert_eq!(resized_logs.area.y + 4, normal_logs.area.y);
+        assert_eq!(
+            render(122, 42, classic_editor.draft.as_ref(), None).2.area,
+            resized_logs.area
+        );
+
+        let mut mascot_editor = DashboardEditor::default();
+        let move_mascot = |kind, column, row| super::MouseEvent {
+            kind, column, row, modifiers: KeyModifiers::NONE,
+        };
+        mascot_editor.mouse(
+            &classic_view,
+            move_mascot(super::MouseEventKind::Down(super::MouseButton::Left), mascot_grip.x + 2, mascot_grip.y),
+        );
+        assert!(matches!(mascot_editor.drag, Some(super::DashboardDrag::Move(Panel::Mascot))));
+        let target = classic_logs.area;
+        mascot_editor.mouse(
+            &classic_view,
+            move_mascot(super::MouseEventKind::Up(super::MouseButton::Left),
+                target.x + target.width / 2, target.y + target.height / 2),
+        );
+        assert!(matches!(mascot_editor.draft, Some(DashboardPreference::Tiled(_))));
+        let (relocated, panes, _) = render(122, 42, None, Some(&mascot_editor));
+        assert!(panes.panel(Panel::Mascot).unwrap().y > mascot_grip.y, "{relocated}");
+        assert_eq!(relocated.matches("[ Binagotchy ]").count(), 1, "{relocated}");
+
+        let editor = DashboardEditor { draft: Some(saved.clone()), ..DashboardEditor::default() };
+        let (edited, edited_view, _) = render(122, 42, Some(&saved), Some(&editor));
+        assert!(edited.contains("Edit layout") && edited.contains("[r] Reset"), "{edited}");
+        assert_eq!(edited_view.panel(Panel::Logs), Some(logs));
+        let (fallback, view, _) = render(45, 22, Some(&saved), Some(&editor));
+        assert!(view.tiled.is_none(), "{fallback}");
+        assert!(fallback.contains("Enlarge the terminal"), "{fallback}");
+        assert_eq!(saved, original);
+        assert_eq!(render(122, 42, Some(&saved), None).1.panel(Panel::Logs), Some(logs));
+
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn dashboard_layout_resizes_attached_mascot_and_hides_panels_without_deleting_logs() {
+        use super::{
+            DashboardEditor, DashboardPresentation, DashboardView, LogView, MouseButton,
+            MouseEvent, MouseEventKind,
+        };
+        use crate::dashboard_layout::{DashboardPreference, Panel};
+
+        fn render(app: &AppState, editor: &DashboardEditor) -> (String, DashboardView, Option<LogView>) {
+            let mut terminal = Terminal::new(TestBackend::new(122, 42)).unwrap();
+            let mut logs = None;
+            let mut view = DashboardView::default();
+            terminal.draw(|frame| {
+                draw_ui(
+                    frame, app, 0, true, &mut logs, None, None, false, &HashMap::new(),
+                    &mut UsageAnimationState::default(),
+                    Some(DashboardPresentation { saved: None, editor: Some(editor), view: &mut view }),
+                );
+            }).unwrap();
+            (terminal_buffer_text(&terminal), view, logs)
+        }
+        let workspace = std::env::temp_dir().join(format!("catdesk-panel-controls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(
+            3200, workspace.to_string_lossy().into_owned(), workspace.join("config.toml")
+        ).unwrap();
+        app.ui_language = UiLanguage::English;
+        app.is_returning_user = true;
+        app.log("INFO", "Keep this log while its panel is hidden".into());
+
+        let mut editor = DashboardEditor::default();
+        let (before, frame, log_view) = render(&app, &editor);
+        let original_logs = log_view.unwrap().area;
+        let divider = frame.attached_divider.as_ref().unwrap();
+        let original_width = divider.mascot_width;
+        let x = divider.area.x + 1;
+        let y = divider.area.y + 2;
+        let event = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        editor.mouse(&frame, event(down, x, y));
+        editor.mouse(&frame, event(drag, x - 9, y));
+        editor.mouse(&frame, event(up, x - 9, y));
+        assert!(matches!(editor.draft, Some(DashboardPreference::Classic { status_ratio: None, .. })));
+
+        let (resized, frame, log_view) = render(&app, &editor);
+        assert!(frame.tiled.is_none(), "{resized}");
+        assert_eq!(frame.attached_divider.as_ref().unwrap().mascot_width, original_width + 9);
+        assert_eq!(original_logs, log_view.unwrap().area);
+        assert!(before.contains("[ Binagotchy ]") && resized.contains("[ Binagotchy ]"));
+
+        let close = frame.close_area(Panel::Mascot).unwrap();
+        editor.mouse(&frame, event(down, close.x + 1, close.y));
+        editor.mouse(&frame, event(up, close.x + 1, close.y));
+        let (no_mascot, frame, _) = render(&app, &editor);
+        assert!(!no_mascot.contains("Binagotchy"), "{no_mascot}");
+        assert_eq!(editor.hidden_panels(), vec![Panel::Mascot]);
+        editor.add_panel_menu = true;
+        let (add, _, _) = render(&app, &editor);
+        assert!(add.contains("Add panel") && add.contains("[1] Binagotchy"), "{add}");
+        assert!(editor.restore_panel(&frame, Panel::Mascot));
+        editor.add_panel_menu = false;
+        let (_, frame, _) = render(&app, &editor);
+        assert_eq!(frame.attached_divider.as_ref().unwrap().mascot_width, original_width + 9);
+
+        let close = frame.close_area(Panel::Logs).unwrap();
+        editor.mouse(&frame, event(down, close.x + 1, close.y));
+        editor.mouse(&frame, event(up, close.x + 1, close.y));
+        let (no_logs, frame, log_view) = render(&app, &editor);
+        assert!(!no_logs.contains("Keep this log"), "{no_logs}");
+        assert!(log_view.is_none());
+        assert!(app.logs.iter().any(|log| log.message.contains("Keep this log")));
+        assert_eq!(editor.hidden_panels(), vec![Panel::Logs]);
+        assert!(editor.restore_panel(&frame, Panel::Logs));
+        let (restored, _, log_view) = render(&app, &editor);
+        assert!(log_view.is_some() && restored.contains("Keep this log"), "{restored}");
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
     fn main_dashboard_renders_traditional_chinese() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4225,6 +4605,7 @@ mod tests {
                     false,
                     &revealed_logs,
                     &mut usage_animation,
+                    None,
                 )
             })
             .expect("draw main dashboard");
@@ -4311,6 +4692,7 @@ mod tests {
                                     false,
                                     &revealed_logs,
                                     &mut usage_animation,
+                                    None,
                                 )
                             })
                             .unwrap();
@@ -4448,6 +4830,7 @@ mod tests {
                                 false,
                                 &revealed_logs,
                                 &mut usage_animation,
+                                None,
                             )
                         })
                         .unwrap();
@@ -4541,6 +4924,7 @@ mod tests {
                         false,
                         &HashMap::new(),
                         &mut UsageAnimationState::default(),
+                        None,
                     )
                 })
                 .unwrap();
@@ -4611,6 +4995,7 @@ mod tests {
                         false,
                         &HashMap::new(),
                         &mut usage_animation,
+                        None,
                     )
                 })
                 .unwrap();
@@ -4876,6 +5261,7 @@ mod tests {
                             false,
                             &HashMap::new(),
                             &mut UsageAnimationState::default(),
+                            None,
                         );
                     })
                     .unwrap();
@@ -5389,6 +5775,7 @@ mod tests {
                         false,
                         &HashMap::new(),
                         &mut UsageAnimationState::default(),
+                        None,
                     );
                 })
                 .unwrap();
@@ -5449,6 +5836,7 @@ mod tests {
                         false,
                         &HashMap::new(),
                         &mut UsageAnimationState::default(),
+                        None,
                     )
                 })
                 .unwrap();
@@ -8175,6 +8563,517 @@ async fn start_services(
     devtools_bridge
 }
 
+// ── Dashboard layout editing ──────────────────────────────
+
+const DASHBOARD_PANELS: [Panel; 4] = [Panel::Status, Panel::Router, Panel::Logs, Panel::Mascot];
+
+fn dashboard_panel_label(panel: Panel, language: UiLanguage) -> &'static str {
+    match panel {
+        Panel::Status => language.text("Status", "狀態"),
+        Panel::Router => "Router",
+        Panel::Logs => language.text("Logs", "紀錄"),
+        Panel::Mascot => "Binagotchy",
+    }
+}
+
+#[derive(Default)]
+struct DashboardView {
+    available: bool,
+    body: Rect,
+    status: Rect,
+    language: UiLanguage,
+    tiled: Option<(DashboardLayout, DashboardGeometry)>,
+    classic_height: Option<u16>,
+    classic_editable: bool,
+    classic_mascot_hidden: bool,
+    classic: Option<ClassicDashboardView>,
+    mascot_hits: Option<DashboardGeometry>,
+    mascot_seed: Option<DashboardLayout>,
+    attached_divider: Option<AttachedMascotDivider>,
+}
+
+struct AttachedMascotDivider {
+    area: Rect,
+    total_width: u16,
+    mascot_width: u16,
+}
+
+struct ClassicDashboardView {
+    geometry: DashboardGeometry,
+    divider: Rect,
+    status_height: u16,
+    seed: Option<DashboardLayout>,
+}
+
+struct DashboardPresentation<'a> {
+    saved: Option<&'a DashboardPreference>,
+    editor: Option<&'a DashboardEditor>,
+    view: &'a mut DashboardView,
+}
+
+#[derive(Default)]
+struct DashboardEditor {
+    draft: Option<DashboardPreference>,
+    drag: Option<DashboardDrag>,
+    pointer: Option<(u16, u16)>,
+    title_hint_started_at: Option<Instant>,
+    add_panel_menu: bool,
+}
+
+enum DashboardDrag {
+    Move(Panel),
+    Hide(Panel),
+    Resize {
+        divider: Divider,
+        layout: DashboardLayout,
+        before: Option<DashboardPreference>,
+    },
+    ResizeClassic {
+        original_height: u16,
+        before: Option<DashboardPreference>,
+    },
+    ResizeAttachedMascot {
+        start_column: u16,
+        total_width: u16,
+        original_width: u16,
+        before: Option<DashboardPreference>,
+    },
+}
+
+impl DashboardView {
+    fn place(
+        body: Rect,
+        available: bool,
+        saved: Option<&DashboardPreference>,
+        editor: Option<&DashboardEditor>,
+    ) -> Self {
+        let requested = match editor {
+            Some(editor) => editor.draft.as_ref(),
+            None => saved,
+        };
+        let mut view = Self { available, body, ..Self::default() };
+        if available {
+            match requested {
+                Some(DashboardPreference::Tiled(layout)) => {
+                    view.tiled = layout.geometry(body).map(|geometry| (layout.clone(), geometry));
+                }
+                requested => {
+                    view.classic_height = requested.and_then(|p| p.classic_status_height(body.height));
+                    view.classic_editable = editor.is_some();
+                    view.classic_mascot_hidden =
+                        requested.is_some_and(|preference| !preference.allows_attached_mascot());
+                }
+            }
+        }
+        view
+    }
+
+    fn panel(&self, panel: Panel) -> Option<Rect> {
+        self.tiled.as_ref()?.1.panel(panel)
+    }
+
+    fn editable_geometry(&self) -> Option<&DashboardGeometry> {
+        self.mascot_hits.as_ref()
+            .or_else(|| self.tiled.as_ref().map(|(_, geometry)| geometry))
+            .or_else(|| self.classic.as_ref().map(|classic| &classic.geometry))
+    }
+
+    fn layout_seed(&self) -> Option<&DashboardLayout> {
+        self.tiled.as_ref().map(|(layout, _)| layout)
+            .or_else(|| self.classic.as_ref()?.seed.as_ref())
+    }
+
+    fn set_attached_mascot_handle(&mut self, area: Rect, total_width: u16) {
+        if area.height >= 3 && total_width >= 56 {
+            // The two adjacent frame columns form the divider. Leave both title corners alone.
+            self.attached_divider = Some(AttachedMascotDivider {
+                area: Rect::new(area.x.saturating_sub(1), area.y + 1, 2, area.height - 2),
+                total_width,
+                mascot_width: area.width,
+            });
+        }
+        if let Some(geometry) = self.editable_geometry() {
+            self.mascot_hits = Some(geometry.with_attached_mascot(area));
+        }
+        if let Some(mut seed) = self.layout_seed().cloned()
+            && seed.add_attached_mascot(self.body, area.width)
+        {
+            // Only use the detached seed after a completed docking operation.
+            self.mascot_seed = Some(seed);
+        }
+    }
+
+    fn close_area(&self, panel: Panel) -> Option<Rect> {
+        let geometry = self.editable_geometry()?;
+        if DASHBOARD_PANELS.iter().filter(|&&id| geometry.panel(id).is_some()).count() <= 1 {
+            return None;
+        }
+        let area = geometry.panel(panel)?;
+        let title_width = terminal_cell_width(dashboard_panel_label(panel, self.language)) as u16 + 4;
+        let x = area.x + 2 + title_width;
+        (x.saturating_add(3) < area.right()).then(|| Rect::new(x, area.y, 3, 1))
+    }
+
+    fn close_at(&self, column: u16, row: u16) -> Option<Panel> {
+        DASHBOARD_PANELS.into_iter().find(|&panel| {
+            self.close_area(panel).is_some_and(|area| rect_contains(area, column, row))
+        })
+    }
+
+    fn can_dock(&self) -> bool {
+        self.layout_seed().is_some() && self.editable_geometry().is_some_and(|geometry| {
+            DASHBOARD_PANELS.iter().filter(|&&panel| geometry.panel(panel).is_some()).take(2).count() == 2
+        })
+    }
+
+    fn set_classic_handles(&mut self, status: Rect, logs: Rect, router_start: Option<u16>) {
+        let status_height = logs.y.saturating_sub(self.body.y);
+        if !self.classic_editable
+            || status.width < 10
+            || logs.height < 3
+            || status_height < 12
+        {
+            return;
+        }
+        let router = router_start
+            .filter(|&y| y > status.y && y < status.bottom().saturating_sub(1))
+            .map_or(Rect::default(), |y| Rect {
+                y, height: status.bottom() - 1 - y, ..status
+            });
+        let status_region = if router.height > 0 {
+            Rect { height: router.y - status.y, ..status }
+        } else {
+            status
+        };
+        let divider = Rect::new(self.body.x, logs.y - 1, self.body.width, 1);
+        let split_y = if router.height > 0 { router.y } else { status.y + status.height / 2 };
+        self.classic = Some(ClassicDashboardView {
+            geometry: DashboardGeometry::for_classic(status_region, router, logs),
+            divider,
+            status_height,
+            seed: DashboardLayout::from_stacked_positions(self.body, split_y, logs.y)
+                .map(|mut layout| {
+                    if self.classic_mascot_hidden {
+                        layout.remove_panel(Panel::Mascot);
+                    }
+                    layout
+                }),
+        });
+    }
+}
+
+impl DashboardEditor {
+    fn title_hint_is_bright(&self, now: Instant) -> bool {
+        self.title_hint_started_at
+            .and_then(|start| now.checked_duration_since(start))
+            .is_some_and(|elapsed| (elapsed.as_millis() / LAYOUT_HANDLE_PULSE_MS) % 2 == 0)
+    }
+
+    fn cancel_drag(&mut self) {
+        match self.drag.take() {
+            Some(DashboardDrag::Resize { before, .. }
+                | DashboardDrag::ResizeClassic { before, .. }
+                | DashboardDrag::ResizeAttachedMascot { before, .. }) => {
+                self.draft = before;
+            }
+            _ => {}
+        }
+        self.pointer = None;
+    }
+
+    fn hidden_panels(&self) -> Vec<Panel> {
+        self.draft.as_ref().map(DashboardPreference::hidden_panels).unwrap_or_default()
+    }
+
+    fn hide_panel(&mut self, view: &DashboardView, panel: Panel) -> bool {
+        if view.close_area(panel).is_none() {
+            return false;
+        }
+        if panel == Panel::Mascot && view.panel(Panel::Mascot).is_none() {
+            self.draft = DashboardPreference::with_attached_mascot_hidden(self.draft.as_ref(), true);
+            return true;
+        }
+        let mut layout = view.mascot_seed.as_ref().or_else(|| view.layout_seed()).cloned()
+            .unwrap_or_else(DashboardLayout::stacked);
+        if !layout.remove_panel(panel) || layout.geometry(view.body).is_none() {
+            return false;
+        }
+        self.draft = Some(DashboardPreference::Tiled(layout));
+        true
+    }
+
+    fn restore_panel(&mut self, view: &DashboardView, panel: Panel) -> bool {
+        if !self.hidden_panels().contains(&panel) || !view.available {
+            return false;
+        }
+        if let Some(DashboardPreference::Tiled(layout)) = self.draft.as_ref() {
+            let mut layout = layout.clone();
+            if !layout.restore_panel(panel, view.body) {
+                return false;
+            }
+            self.draft = Some(DashboardPreference::Tiled(layout));
+            return true;
+        }
+        if panel == Panel::Mascot {
+            self.draft = DashboardPreference::with_attached_mascot_hidden(self.draft.as_ref(), false);
+            return true;
+        }
+        false
+    }
+
+    fn dock_at(
+        view: &DashboardView,
+        source: Panel,
+        column: u16,
+        row: u16,
+    ) -> Option<(DashboardLayout, Panel, Dock)> {
+        let (target, dock) = view.editable_geometry()?.drop_target(source, column, row)?;
+        let mut candidate = view.mascot_seed.as_ref().or_else(|| view.layout_seed())?.clone();
+        if candidate.dock(source, target, dock) && candidate.geometry(view.body).is_some() {
+            Some((candidate, target, dock))
+        } else {
+            None
+        }
+    }
+
+    fn mouse(&mut self, view: &DashboardView, mouse: MouseEvent) -> bool {
+        if self.add_panel_menu {
+            return false;
+        }
+        let (column, row) = (mouse.column, mouse.row);
+        let previous = self.pointer.replace((column, row));
+        let Some(geometry) = view.editable_geometry() else {
+            self.cancel_drag();
+            return false;
+        };
+        let moved_title = matches!(self.drag, Some(DashboardDrag::Move(_)))
+            && matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left))
+            && previous != Some((column, row));
+        if moved_title {
+            self.title_hint_started_at = None;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = if let Some(panel) = view.close_at(column, row) {
+                    Some(DashboardDrag::Hide(panel))
+                } else if let Some(divider) = &view.attached_divider
+                    && rect_contains(divider.area, column, row)
+                {
+                    Some(DashboardDrag::ResizeAttachedMascot {
+                        start_column: column,
+                        total_width: divider.total_width,
+                        original_width: divider.mascot_width,
+                        before: self.draft.clone(),
+                    })
+                } else if let Some(classic) = &view.classic
+                    && rect_contains(classic.divider, column, row)
+                {
+                    Some(DashboardDrag::ResizeClassic {
+                        original_height: classic.status_height,
+                        before: self.draft.clone(),
+                    })
+                } else if let Some((layout, _)) = &view.tiled
+                    && let Some(divider) = geometry.divider_at(column, row)
+                {
+                    Some(DashboardDrag::Resize {
+                        divider,
+                        layout: layout.clone(),
+                        before: self.draft.clone(),
+                    })
+                } else if view.can_dock() {
+                    geometry.title_at(column, row).map(DashboardDrag::Move)
+                } else {
+                    None
+                };
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                let released = matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
+                match &self.drag {
+                    Some(DashboardDrag::Hide(panel)) if released => {
+                        if view.close_at(column, row) == Some(*panel) {
+                            self.hide_panel(view, *panel);
+                        }
+                    }
+                    Some(DashboardDrag::Hide(panel)) if view.close_at(column, row) != Some(*panel) => {
+                        self.drag = None;
+                    }
+                    Some(DashboardDrag::Move(panel)) if released => {
+                        if let Some((candidate, _, _)) = Self::dock_at(view, *panel, column, row) {
+                            self.draft = Some(DashboardPreference::Tiled(candidate));
+                        }
+                    }
+                    Some(DashboardDrag::Resize { divider, layout, before }) => {
+                        let mut candidate = layout.clone();
+                        self.draft = if candidate.resize(divider, column, row) {
+                            Some(DashboardPreference::Tiled(candidate))
+                        } else {
+                            before.clone()
+                        };
+                    }
+                    Some(DashboardDrag::ResizeClassic { original_height, before }) => {
+                        let height = row.saturating_sub(view.body.y).saturating_add(1);
+                        let candidate = if before.is_some() {
+                            DashboardPreference::with_classic_height(before.as_ref(), view.body.height, height)
+                        } else {
+                            DashboardPreference::classic_from_height(view.body.height, height)
+                        };
+                        self.draft = candidate.filter(|pref| {
+                            pref.classic_status_height(view.body.height) != Some(*original_height)
+                        }).or_else(|| before.clone());
+                    }
+                    Some(DashboardDrag::ResizeAttachedMascot {
+                        start_column, total_width, original_width, before,
+                    }) => {
+                        let requested = (i32::from(*original_width) + i32::from(*start_column) - i32::from(column))
+                            .clamp(0, i32::from(u16::MAX)) as u16;
+                        let candidate = DashboardPreference::with_attached_mascot_width(
+                            before.as_ref(), *total_width, requested,
+                        );
+                        self.draft = candidate.filter(|pref| {
+                            pref.attached_mascot_width(*total_width) != Some(*original_width)
+                        }).or_else(|| before.clone());
+                    }
+                    _ => {}
+                }
+                if released {
+                    self.drag = None;
+                }
+            }
+            _ => {}
+        }
+        moved_title
+    }
+}
+
+fn draw_layout_editor_handles(
+    f: &mut Frame,
+    view: &DashboardView,
+    editor: &DashboardEditor,
+    language: UiLanguage,
+    now: Instant,
+) {
+    let Some(geometry) = view.editable_geometry() else {
+        return;
+    };
+    let palette = TUI_PALETTE;
+    let source = match &editor.drag {
+        Some(DashboardDrag::Move(panel)) => Some(*panel),
+        _ => None,
+    };
+    let target = source.and_then(|source| {
+        let (column, row) = editor.pointer?;
+        DashboardEditor::dock_at(view, source, column, row).map(|(_, target, dock)| (target, dock))
+    });
+    let active_style = Style::default().fg(palette.selection_fg).bg(palette.selection_bg);
+    let handle_style = Style::default().fg(palette.info_fg);
+    let can_dock = view.can_dock();
+    for panel in DASHBOARD_PANELS {
+        if can_dock {
+            if let Some(area) = geometry.panel(panel) {
+                let label = dashboard_panel_label(panel, language);
+                let moving = source == Some(panel);
+                // Blink just the outline. Keep the title visible at all times.
+                let outline = if moving || editor.title_hint_is_bright(now) {
+                    active_style.add_modifier(Modifier::BOLD)
+                } else {
+                    handle_style
+                };
+                let label_style = if moving { active_style } else { Style::default().fg(palette.title_fg) };
+                let title = Line::from(vec![
+                    Span::styled("[ ", outline),
+                    Span::styled(label, label_style),
+                    Span::styled(" ]", outline),
+                ]);
+                let width = title.width() as u16;
+                if area.width.saturating_sub(2) >= width {
+                    f.render_widget(Paragraph::new(title), Rect::new(area.x + 1, area.y, width, 1));
+                }
+            }
+        }
+        if let Some(close) = view.close_area(panel) {
+            let hovered = editor.pointer.is_some_and(|(column, row)| rect_contains(close, column, row));
+            let style = if hovered { active_style } else { handle_style };
+            f.render_widget(Paragraph::new(Line::styled("[×]", style)), close);
+        }
+    }
+    let idle_divider = Style::default().fg(palette.border_fg);
+    let divider_style = |area: Rect, being_resized: bool| {
+        if being_resized
+            || (editor.drag.is_none()
+                && editor.pointer.is_some_and(|(column, row)| rect_contains(area, column, row)))
+        {
+            active_style
+        } else {
+            idle_divider
+        }
+    };
+    if let Some(attached) = &view.attached_divider {
+        let resizing = matches!(editor.drag, Some(DashboardDrag::ResizeAttachedMascot { .. }));
+        f.buffer_mut().set_style(attached.area, divider_style(attached.area, resizing));
+    }
+    if let Some(classic) = &view.classic {
+        let resizing = matches!(editor.drag, Some(DashboardDrag::ResizeClassic { .. }));
+        f.buffer_mut().set_style(classic.divider, divider_style(classic.divider, resizing));
+    }
+    for divider in &geometry.dividers {
+        let area = divider.area;
+        let resizing = matches!(&editor.drag, Some(DashboardDrag::Resize { divider: held, .. })
+            if held.same_split(divider));
+        let style = divider_style(area, resizing);
+        let symbol = match divider.axis {
+            SplitAxis::Horizontal => "│",
+            SplitAxis::Vertical => "─",
+        };
+        for row in area.y..area.bottom() {
+            for column in area.x..area.right() {
+                if let Some(cell) = f.buffer_mut().cell_mut((column, row)) {
+                    cell.set_symbol(symbol).set_style(style);
+                }
+            }
+        }
+    }
+    if let Some((panel, side)) = target
+        && let Some(area) = geometry.panel(panel)
+    {
+        let highlight = match side {
+            Dock::Center | Dock::Top => Rect { height: 1, ..area },
+            Dock::Bottom => Rect { y: area.bottom() - 1, height: 1, ..area },
+            Dock::Left => Rect { width: 1, ..area },
+            Dock::Right => Rect { x: area.right() - 1, width: 1, ..area },
+        };
+        f.buffer_mut().set_style(highlight, active_style);
+    }
+}
+
+fn draw_restore_dashboard_panel_menu(f: &mut Frame, editor: &DashboardEditor, language: UiLanguage) {
+    let panels = editor.hidden_panels();
+    if !editor.add_panel_menu || panels.is_empty() {
+        return;
+    }
+    let palette = TUI_PALETTE;
+    let area = centered_rect(44, panels.len() as u16 + 4, f.area());
+    let block = Block::bordered()
+        .title(language.text(" Add panel ", " 加回面板 "))
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.info_fg));
+    let key = Style::default().fg(palette.key_fg).add_modifier(Modifier::BOLD);
+    let mut options = panels.into_iter().enumerate().map(|(index, panel)| {
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(format!("[{}] ", index + 1), key),
+            Span::raw(dashboard_panel_label(panel, language)),
+        ])
+    }).collect::<Vec<_>>();
+    options.push(Line::from(""));
+    options.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled("[Esc] ", key),
+        Span::raw(language.text("Back", "返回")),
+    ]));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(options).block(block), area);
+}
+
 // ── Phase 2: Main TUI ──────────────────────────────────────
 
 async fn run_tui(
@@ -8185,9 +9084,6 @@ async fn run_tui(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut log_scroll: usize = 0;
     let mut log_follow_tail = true;
-    let mut last_log_max_scroll: usize = 0;
-    let mut last_log_effective_scroll: usize = 0;
-    let mut last_log_view: Option<LogView> = None;
     let mut selection = Selection::new();
     // (message, position (col, row), created_at)
     let mut toast: Option<(&str, (u16, u16), Instant)> = None;
@@ -8203,6 +9099,11 @@ async fn run_tui(
     let mut pending_workspace_selection: Option<workspace_router::PendingSessionSelection> = None;
     let mut workspace_selection_index = 0usize;
     let mut last_workspace_selection_poll = Instant::now() - WORKSPACE_SELECTION_POLL_INTERVAL;
+    let mut saved_dashboard_layout = load_app_config().ok().and_then(|config| config.dashboard_layout);
+    // A saved docked layout already means the user has used a title handle.
+    let mut title_drag_seen = matches!(saved_dashboard_layout, Some(DashboardPreference::Tiled(_)));
+    let mut dashboard_editor: Option<DashboardEditor> = None;
+    let mut dashboard_view = DashboardView::default();
 
     loop {
         {
@@ -8220,6 +9121,11 @@ async fn run_tui(
                     != pending.as_ref().map(|current| current.session_id.as_str());
                 if changed {
                     workspace_selection_index = 0;
+                    if pending.is_some()
+                        && let Some(editor) = dashboard_editor.as_mut()
+                    {
+                        editor.cancel_drag();
+                    }
                 }
                 if let Some(selection) = pending.as_ref() {
                     workspace_selection_index =
@@ -8229,7 +9135,7 @@ async fn run_tui(
             }
             last_workspace_selection_poll = Instant::now();
         }
-        {
+        let last_log_view = {
             let reveal_remaining = mcp_url_revealed_until
                 .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
             if mcp_url_revealed_until.is_some() && reveal_remaining.is_none() {
@@ -8258,6 +9164,11 @@ async fn run_tui(
                     mcp_reveal_button_hovered,
                     &log_secret_revealed_until,
                     &mut usage_animation,
+                    Some(DashboardPresentation {
+                        saved: saved_dashboard_layout.as_ref(),
+                        editor: dashboard_editor.as_ref(),
+                        view: &mut dashboard_view,
+                    }),
                 );
                 if let Some(pending) = pending_workspace_selection.as_ref() {
                     draw_workspace_selection_modal(f, &app, pending, workspace_selection_index);
@@ -8301,15 +9212,13 @@ async fn run_tui(
                     new_lines.push(line);
                 }
             })?;
-            if let Some(log_view) = latest_log_view {
-                last_log_max_scroll = log_view.max_scroll;
-                last_log_effective_scroll = log_view.effective_scroll;
-                last_log_view = Some(log_view);
-                if !log_follow_tail && log_scroll > last_log_max_scroll {
-                    log_scroll = last_log_max_scroll;
-                }
-            }
             screen_lines = new_lines;
+            latest_log_view
+        };
+        let (last_log_max_scroll, last_log_effective_scroll) = last_log_view.as_ref()
+            .map_or((0, 0), |view| (view.max_scroll, view.effective_scroll));
+        if last_log_view.is_some() && !log_follow_tail {
+            log_scroll = log_scroll.min(last_log_max_scroll);
         }
 
         let snapshots = {
@@ -8409,8 +9318,80 @@ async fn run_tui(
                         continue;
                     }
                     selection.clear();
+                    if let Some(editor) = dashboard_editor.as_mut() {
+                        if editor.add_panel_menu {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('a' | 'A') => editor.add_panel_menu = false,
+                                KeyCode::Char(key @ '1'..='4') => {
+                                    if let Some(panel) = editor.hidden_panels().get((key as usize) - ('1' as usize)).copied() {
+                                        if editor.restore_panel(&dashboard_view, panel) {
+                                            editor.add_panel_menu = false;
+                                        } else {
+                                            toast = Some((
+                                                current_ui_language.text(
+                                                    "Enlarge the terminal to add this panel",
+                                                    "請放大終端視窗再加回這個面板",
+                                                ),
+                                                (2, 2),
+                                                Instant::now(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        match key.code {
+                            KeyCode::Esc => dashboard_editor = None,
+                            KeyCode::Char('a' | 'A') if !editor.hidden_panels().is_empty() => {
+                                editor.cancel_drag();
+                                editor.add_panel_menu = true;
+                            }
+                            KeyCode::Char('r' | 'R') => {
+                                editor.cancel_drag();
+                                editor.draft = None;
+                            }
+                            KeyCode::Char('l' | 'L') => {
+                                let draft = editor.draft.clone();
+                                if draft == saved_dashboard_layout {
+                                    dashboard_editor = None;
+                                    continue;
+                                }
+                                let for_disk = draft.clone();
+                                let result = tokio::task::spawn_blocking(move || save_dashboard_layout(for_disk))
+                                    .await
+                                    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+                                let message = match result {
+                                    Ok(_) => {
+                                        saved_dashboard_layout = draft;
+                                        dashboard_editor = None;
+                                        current_ui_language.text("Layout saved", "版面已儲存")
+                                    }
+                                    Err(error) => {
+                                        state.lock().await.log(
+                                            "ERROR",
+                                            format!("Failed to save dashboard layout: {error}"),
+                                        );
+                                        current_ui_language.text("Could not save layout", "無法儲存版面")
+                                    }
+                                };
+                                toast = Some((message, (2, 2), Instant::now()));
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     match key.code {
                         KeyCode::Char('q') => break,
+                        KeyCode::Char('l' | 'L') if dashboard_view.available => {
+                            dashboard_editor = Some(DashboardEditor {
+                                draft: saved_dashboard_layout.clone(),
+                                title_hint_started_at: (!title_drag_seen).then(Instant::now),
+                                ..DashboardEditor::default()
+                            });
+                            mcp_reveal_button_hovered = false;
+                        }
                         KeyCode::Char('e') => {
                             let export_result = {
                                 let app = state.lock().await;
@@ -8464,6 +9445,16 @@ async fn run_tui(
                     }
                 }
                 Event::Mouse(_) if pending_workspace_selection.is_some() => continue,
+                Event::Mouse(mouse) if dashboard_editor.is_some() => {
+                    if let Some(editor) = dashboard_editor.as_mut() {
+                        title_drag_seen |= editor.mouse(&dashboard_view, mouse);
+                    }
+                }
+                Event::Resize(_, _) => {
+                    if let Some(editor) = dashboard_editor.as_mut() {
+                        editor.cancel_drag();
+                    }
+                }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         selection.start = Some((mouse.column, mouse.row));
@@ -8497,7 +9488,16 @@ async fn run_tui(
                                 } else {
                                     let row = start.1 as usize;
                                     if row < screen_lines.len() {
-                                        let line = &screen_lines[row];
+                                        let status = dashboard_view.status;
+                                        let line = if rect_contains(status, mouse.column, mouse.row) {
+                                            extract_from_screen(
+                                                &screen_lines,
+                                                (status.x, mouse.row),
+                                                (status.right().saturating_sub(1), mouse.row),
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
                                         let clicked_log = last_log_view.as_ref().and_then(|view| {
                                             view.log_id_at(mouse.column, mouse.row)
                                         });
@@ -8621,12 +9621,14 @@ async fn run_tui(
                         }
                     }
                     MouseEventKind::Moved => {
-                        mcp_reveal_button_hovered = reveal_button_hovered(
-                            &screen_lines,
-                            mouse.column,
-                            mouse.row,
-                            current_ui_language,
-                        );
+                        mcp_reveal_button_hovered =
+                            rect_contains(dashboard_view.status, mouse.column, mouse.row)
+                                && reveal_button_hovered(
+                                    &screen_lines,
+                                    mouse.column,
+                                    mouse.row,
+                                    current_ui_language,
+                                );
                     }
                     MouseEventKind::ScrollUp => {
                         if log_follow_tail {
@@ -9207,8 +10209,11 @@ fn draw_ui(
     mcp_reveal_button_hovered: bool,
     log_secret_revealed_until: &HashMap<u64, Instant>,
     usage_animation: &mut UsageAnimationState,
+    presentation: Option<DashboardPresentation<'_>>,
 ) {
     let palette = TUI_PALETTE;
+    let editor = presentation.as_ref().and_then(|presentation| presentation.editor);
+    let saved_layout = presentation.as_ref().and_then(|presentation| presentation.saved);
     let ui_language = app.ui_language;
     let area = f.area();
     let now_millis = SystemTime::now()
@@ -9232,25 +10237,42 @@ fn draw_ui(
     let max_status_height = body_height.saturating_sub(logs_min_height).max(17);
     // Keep the main panel deterministic: mascot size must not drive layout.
     let status_height_limit = STATUS_PANEL_HEIGHT + if show_dashboard { 4 } else { 0 };
-    let status_height = status_height_limit.min(max_status_height).min(body_height);
-    let status_area = Rect::new(area.x, area.y, area.width, status_height);
-    let logs_area = Rect::new(
-        area.x,
-        status_area.bottom(),
-        area.width,
-        body_height - status_height,
-    );
-    let footer_area = Rect::new(area.x, logs_area.bottom(), area.width, footer_height);
+    let default_status_height = status_height_limit.min(max_status_height).min(body_height);
+    let body = Rect { height: body_height, ..area };
+    let mut view = DashboardView::place(body, show_dashboard, saved_layout, editor);
+    view.language = ui_language;
+    let requested_layout = match editor {
+        Some(editor) => editor.draft.as_ref(),
+        None => saved_layout,
+    };
+    let active_preference = requested_layout.filter(|pref| {
+        show_dashboard && (!matches!(pref, DashboardPreference::Tiled(_)) || view.tiled.is_some())
+    });
+    let status_height = view.classic_height.unwrap_or(default_status_height);
+    let status_area = if view.tiled.is_some() {
+        view.panel(Panel::Status).unwrap_or_default()
+    } else {
+        Rect::new(area.x, area.y, area.width, status_height)
+    };
+    let logs_area = if view.tiled.is_some() {
+        view.panel(Panel::Logs).unwrap_or_default()
+    } else {
+        Rect::new(area.x, area.y + status_height, area.width, body_height - status_height)
+    };
+    let footer_area = Rect::new(area.x, body.bottom(), area.width, footer_height);
 
-    let show_mascot = area.width >= 120;
-    let status_columns = if show_mascot {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Min(0),
-                Constraint::Length(TUI_MASCOT_BLOCK_WIDTH),
-            ])
-            .split(status_area)
+    let detached_mascot = view.panel(Panel::Mascot);
+    let show_attached_mascot = detached_mascot.is_none()
+        && status_area.width >= 120
+        && active_preference.is_none_or(DashboardPreference::allows_attached_mascot);
+    let separate_mascot = show_attached_mascot && view.tiled.is_none();
+    let mascot_columns = |container: Rect| {
+        let width = active_preference.and_then(|pref| pref.attached_mascot_width(container.width))
+            .unwrap_or(TUI_MASCOT_BLOCK_WIDTH);
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).split(container)
+    };
+    let status_columns = if separate_mascot {
+        mascot_columns(status_area)
     } else {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -9269,10 +10291,31 @@ fn draw_ui(
         .borders(Borders::ALL)
         .border_type(palette.border_type)
         .border_style(Style::default().fg(palette.border_fg));
-    let status_inner = status_block.inner(status_columns[0]);
-    let status_content = status_inner.inner(Margin {
-        horizontal: 2,
-        vertical: 1,
+    let status_outline = status_columns[0];
+    let status_inner = status_block.inner(status_outline);
+    let (status_slot, attached_mascot, attached_total_width) = if separate_mascot {
+        (status_inner, Some(status_columns[1]), status_area.width)
+    } else if show_attached_mascot {
+        // In a tiled layout the title and full outside border belong to Status.
+        let inside = mascot_columns(status_inner);
+        (inside[0], Some(inside[1]), status_inner.width)
+    } else {
+        (status_inner, None, 0)
+    };
+    view.status = status_slot;
+    let status_content = status_slot.inner(if view.tiled.is_some() {
+        Margin { horizontal: 1, vertical: 0 }
+    } else {
+        Margin { horizontal: 2, vertical: 1 }
+    });
+    let router_area = view.panel(Panel::Router);
+    let router_block = Block::default()
+        .title(" Router ")
+        .borders(Borders::ALL)
+        .border_type(palette.border_type)
+        .border_style(Style::default().fg(palette.border_fg));
+    let router_content = router_area.map(|area| {
+        router_block.inner(area).inner(Margin { horizontal: 1, vertical: 0 })
     });
 
     // ── Status ──
@@ -9331,7 +10374,9 @@ fn draw_ui(
     } else {
         modes.map(|(mode, _)| (mode, mode.label_for(ui_language)))
     };
-    let status_content_height = status_height.saturating_sub(4) as usize;
+    let status_content_height = usize::from(status_content.height);
+    let topology_content = router_content.unwrap_or(status_content);
+    let topology_width = usize::from(topology_content.width);
     let flow_block_lines = 2;
 
     let all_time_usage = app.all_time_usage();
@@ -9435,44 +10480,57 @@ fn draw_ui(
     ]);
 
     let mut bottom_topology = None;
-    let detail_layout = if show_dashboard {
+    let mut detached_topology = None;
+    let mut classic_router_offset = None;
+    let mut classic_router_gap = false;
+    let detail_layout = if show_dashboard && (view.tiled.is_none() || router_area.is_some()) {
         let progress = app.flows.iter().find_map(|flow| flow_topology_progress(flow, now_millis));
         // One row below the graph belongs to the current tool name.
         let topology_area = Rect {
-            height: status_content.height.saturating_sub(1),
-            ..status_content
+            height: topology_content.height.saturating_sub(1),
+            ..topology_content
         };
         let topology = dashboard_topology_lines(app, &palette, topology_area, progress);
-        let detail_columns = app.workspace_worker.then(|| topology.visible_columns(status_width));
+        let detail_columns = app.workspace_worker.then(|| topology.visible_columns(topology_width));
         let DashboardTopology {
             lines: topology,
             center_x,
         } = topology;
-        if status_lines.len() + topology.len() < status_content_height
-            && status_lines.iter().all(|line| line.width() <= status_width)
-        {
-            status_lines.extend(topology);
+        if router_area.is_some() {
+            detached_topology = Some(topology);
         } else {
-            // Keep the graph and the tool name together below wrapping metadata.
-            bottom_topology = Some(topology);
+            classic_router_gap = topology.first().is_some_and(|line| line.width() == 0);
+            if status_lines.len() + topology.len() < status_content_height
+                && status_lines.iter().all(|line| line.width() <= status_width)
+            {
+                classic_router_offset = Some(status_lines.len() as u16);
+                status_lines.extend(topology);
+            } else {
+                // Keep the graph and the tool name together below wrapping metadata.
+                bottom_topology = Some(topology);
+            }
         }
         Some((center_x, detail_columns))
     } else {
         None
     };
 
-    let flow_room = match &bottom_topology {
-        Some(topology) => status_content_height.saturating_sub(topology.len()).min(1),
-        None => status_content_height.saturating_sub(status_lines.len()),
+    let flow_room = if let Some(topology) = &detached_topology {
+        usize::from(topology_content.height).saturating_sub(topology.len())
+    } else {
+        match &bottom_topology {
+            Some(topology) => status_content_height.saturating_sub(topology.len()).min(1),
+            None => status_content_height.saturating_sub(status_lines.len()),
+        }
     };
     if let Some((center_x, columns)) = detail_layout.filter(|_| flow_room > 0) {
-        let lines = bottom_topology.as_mut().unwrap_or(&mut status_lines);
+        let lines = detached_topology.as_mut().or(bottom_topology.as_mut()).unwrap_or(&mut status_lines);
         let call_line = |text: &str| {
             if let Some(columns) = &columns {
                 dashboard_tool_line(text, flow_meta_style, center_x, columns)
             } else {
-                let text = trim_line(text, FLOW_ROW_CELLS.min(status_width));
-                center_dashboard_detail(Line::styled(text, flow_meta_style), center_x, status_width)
+                let text = trim_line(text, FLOW_ROW_CELLS.min(topology_width));
+                center_dashboard_detail(Line::styled(text, flow_meta_style), center_x, topology_width)
             }
         };
         let telemetry_line = |usage| {
@@ -9485,7 +10543,7 @@ fn draw_ui(
                     &palette,
                 ),
                 center_x,
-                status_width,
+                topology_width,
             )
         };
         // Keep one tool name even when there's no room for its telemetry.
@@ -9711,20 +10769,21 @@ fn draw_ui(
         status_lines = guide_lines;
     }
 
-    f.render_widget(status_block, status_columns[0]);
-    if show_mascot {
+    f.render_widget(status_block, status_outline);
+    if let Some(mascot_area) = detached_mascot.or(attached_mascot) {
         let mascot_block = Block::default()
             .title(" Binagotchy ")
             .borders(Borders::ALL)
             .border_type(palette.border_type)
             .border_style(Style::default().fg(palette.border_fg));
-        let mascot_inner = mascot_block.inner(status_columns[1]);
-        f.render_widget(mascot_block, status_columns[1]);
-        let mascot = Paragraph::new(render_tui_lines(
+        let mascot_inner = mascot_block.inner(mascot_area);
+        f.render_widget(mascot_block, mascot_area);
+        let lines = render_tui_lines_fitting(
             app.mascot.current_tui_frame(now_millis),
+            mascot_inner.width,
             mascot_inner.height,
-        ))
-        .alignment(Alignment::Center);
+        );
+        let mascot = Paragraph::new(lines).alignment(Alignment::Center);
         f.render_widget(mascot, mascot_inner);
     }
 
@@ -9735,6 +10794,19 @@ fn draw_ui(
         height: metadata_height,
         ..status_content
     };
+    let router_start = if classic_router_gap {
+        if bottom_topology.is_some() {
+            Some(metadata_area.bottom())
+        } else {
+            classic_router_offset.map(|offset| status_content.y + offset)
+        }
+    } else {
+        None
+    };
+    view.set_classic_handles(status_outline, logs_area, router_start);
+    if editor.is_some() && let Some(area) = attached_mascot {
+        view.set_attached_mascot_handle(area, attached_total_width);
+    }
     let status = Paragraph::new(status_lines).wrap(Wrap { trim: false });
     f.render_widget(status, metadata_area);
     if let Some(topology) = bottom_topology {
@@ -9745,79 +10817,98 @@ fn draw_ui(
         };
         f.render_widget(Paragraph::new(topology), topology_area);
     }
-
-    // ── Logs ──
-    const LOG_PREFIX_WIDTH: usize = 16;
-    let log_content_width = logs_area.width.saturating_sub(2) as usize;
-    let message_width = log_content_width.saturating_sub(LOG_PREFIX_WIDTH).max(1);
-    let mut log_rows: Vec<(u64, ListItem<'static>)> = Vec::new();
-    for entry in &app.logs {
-        let color = match entry.level {
-            "ERROR" => palette.danger_fg,
-            "WARN" => palette.warning_fg,
-            _ => palette.muted_fg,
-        };
-        let message = mask_secret_log_message(
-            &entry.message,
-            log_secret_revealed_until.contains_key(&entry.id),
-        );
-        let message = localize_log_message(&message, ui_language);
-        let wrapped = wrap_log_message(&message, message_width);
-        for (index, line) in wrapped.into_iter().enumerate() {
-            let item = if index == 0 {
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {} ", entry.time),
-                        Style::default().fg(palette.muted_fg),
-                    ),
-                    Span::styled(format!("{:5} ", entry.level), Style::default().fg(color)),
-                    Span::styled(line, Style::default().fg(palette.primary_fg)),
-                ]))
-            } else {
-                ListItem::new(Line::from(vec![
-                    Span::raw(" ".repeat(LOG_PREFIX_WIDTH)),
-                    Span::styled(line, Style::default().fg(palette.primary_fg)),
-                ]))
-            };
-            log_rows.push((entry.id, item));
-        }
+    if let (Some(area), Some(content), Some(topology)) =
+        (router_area, router_content, detached_topology)
+    {
+        f.render_widget(router_block, area);
+        f.render_widget(Paragraph::new(topology), content);
     }
 
-    let visible_height = logs_area.height.saturating_sub(2) as usize;
-    let total = log_rows.len();
-    let max_scroll = total.saturating_sub(visible_height);
-    let effective_scroll = if log_follow_tail {
-        max_scroll
+    // ── Logs ──
+    if logs_area.width == 0 || logs_area.height == 0 {
+        *log_view = None;
     } else {
-        log_scroll.min(max_scroll)
-    };
-    let visible_log_ids = log_rows
-        .iter()
-        .skip(effective_scroll)
-        .take(visible_height)
-        .map(|(log_id, _)| *log_id)
-        .collect();
-    *log_view = Some(LogView {
-        max_scroll,
-        effective_scroll,
-        area: logs_area,
-        visible_log_ids,
-    });
-    let visible_items: Vec<ListItem> = log_rows
-        .into_iter()
-        .skip(effective_scroll)
-        .take(visible_height)
-        .map(|(_, item)| item)
-        .collect();
-    let logs = List::new(visible_items).block(
-        Block::default()
-            .title(ui_language.text(" Logs ", " 紀錄 "))
-            .borders(Borders::ALL)
-            .border_type(palette.border_type)
-            .border_style(Style::default().fg(palette.border_fg)),
-    );
-    f.render_widget(logs, logs_area);
-    draw_dashboard_footer(f, footer_area, &palette, ui_language);
+        const LOG_PREFIX_WIDTH: usize = 16;
+        let log_content_width = logs_area.width.saturating_sub(2) as usize;
+        let message_width = log_content_width.saturating_sub(LOG_PREFIX_WIDTH).max(1);
+        let mut log_rows: Vec<(u64, ListItem<'static>)> = Vec::new();
+        for entry in &app.logs {
+            let color = match entry.level {
+                "ERROR" => palette.danger_fg,
+                "WARN" => palette.warning_fg,
+                _ => palette.muted_fg,
+            };
+            let message = mask_secret_log_message(
+                &entry.message,
+                log_secret_revealed_until.contains_key(&entry.id),
+            );
+            let message = localize_log_message(&message, ui_language);
+            let wrapped = wrap_log_message(&message, message_width);
+            for (index, line) in wrapped.into_iter().enumerate() {
+                let item = if index == 0 {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(" {} ", entry.time),
+                            Style::default().fg(palette.muted_fg),
+                        ),
+                        Span::styled(format!("{:5} ", entry.level), Style::default().fg(color)),
+                        Span::styled(line, Style::default().fg(palette.primary_fg)),
+                    ]))
+                } else {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(" ".repeat(LOG_PREFIX_WIDTH)),
+                        Span::styled(line, Style::default().fg(palette.primary_fg)),
+                    ]))
+                };
+                log_rows.push((entry.id, item));
+            }
+        }
+
+        let visible_height = logs_area.height.saturating_sub(2) as usize;
+        let total = log_rows.len();
+        let max_scroll = total.saturating_sub(visible_height);
+        let effective_scroll = if log_follow_tail {
+            max_scroll
+        } else {
+            log_scroll.min(max_scroll)
+        };
+        let visible_log_ids = log_rows
+            .iter()
+            .skip(effective_scroll)
+            .take(visible_height)
+            .map(|(log_id, _)| *log_id)
+            .collect();
+        *log_view = Some(LogView {
+            max_scroll,
+            effective_scroll,
+            area: logs_area,
+            visible_log_ids,
+        });
+        let visible_items: Vec<ListItem> = log_rows
+            .into_iter()
+            .skip(effective_scroll)
+            .take(visible_height)
+            .map(|(_, item)| item)
+            .collect();
+        let logs = List::new(visible_items).block(
+            Block::default()
+                .title(ui_language.text(" Logs ", " 紀錄 "))
+                .borders(Borders::ALL)
+                .border_type(palette.border_type)
+                .border_style(Style::default().fg(palette.border_fg)),
+        );
+        f.render_widget(logs, logs_area);
+    }
+    if let Some(editor) = editor {
+        draw_layout_editor_handles(f, &view, editor, ui_language, Instant::now());
+    }
+    draw_dashboard_footer(f, footer_area, &palette, ui_language, &view, editor);
+    if let Some(editor) = editor {
+        draw_restore_dashboard_panel_menu(f, editor, ui_language);
+    }
+    if let Some(presentation) = presentation {
+        *presentation.view = view;
+    }
 
     // ── Floating toast (top-most layer) ──
     if let Some((msg, pos)) = toast {
@@ -9830,13 +10921,21 @@ fn draw_dashboard_footer(
     area: Rect,
     palette: &Palette,
     language: UiLanguage,
+    view: &DashboardView,
+    editor: Option<&DashboardEditor>,
 ) {
+    let editing = editor.is_some();
     if area.width == 0 || area.height == 0 {
         return;
     }
     let inner = if area.height >= 3 {
+        let title = if editing {
+            language.text(" Edit layout ", " 編輯版面 ")
+        } else {
+            language.text(" Keys ", " 按鍵 ")
+        };
         let block = Block::default()
-            .title(language.text(" Keys ", " 按鍵 "))
+            .title(title)
             .borders(Borders::ALL)
             .border_type(palette.border_type)
             .border_style(Style::default().fg(palette.border_fg));
@@ -9846,16 +10945,68 @@ fn draw_dashboard_footer(
     } else {
         area
     };
-    // Keep the same two-cell right inset as the launcher. At very small
-    // widths, spend those cells on the key hints instead.
+    // Keep the same two-cell right inset as the launcher.
     let row = if inner.width >= 22 {
         Rect::new(inner.x + 1, inner.y, inner.width - 3, 1)
     } else {
         inner
     };
     let key = Style::default().fg(palette.key_fg);
+    let width = usize::from(row.width);
+    if let Some(editor) = editor {
+        let can_add = !editor.hidden_panels().is_empty();
+        let detail = if view.can_dock() {
+            language.text(
+                "Drag titles to move, dividers to resize  [×] Hide",
+                "拖標題移動，拖分隔線調整大小  [×] 隱藏",
+            )
+        } else if view.attached_divider.is_some()
+            || view.classic.is_some()
+            || view.editable_geometry().is_some_and(|geometry| !geometry.dividers.is_empty())
+        {
+            language.text("Drag the divider to resize", "拖分隔線調整大小")
+        } else if view.editable_geometry().is_some() {
+            language.text("Keep one panel visible", "至少保留一個面板")
+        } else if view.available {
+            language.text("Enlarge the terminal", "請放大終端視窗")
+        } else {
+            language.text("Layout editing paused", "版面編輯暫停")
+        };
+        let mut actions = vec![
+            Span::styled("[l]", key),
+            Span::raw(language.text(" Save  ", " 儲存  ")),
+            Span::styled("[Esc]", key),
+            Span::raw(language.text(" Cancel  ", " 取消  ")),
+            Span::styled("[r]", key),
+            Span::raw(language.text(" Reset", " 還原")),
+        ];
+        if can_add {
+            actions.extend([
+                Span::raw("  "),
+                Span::styled("[a]", key),
+                Span::raw(language.text(" Add panel", " 加回面板")),
+            ]);
+        }
+        let compact = if can_add { "[l] [Esc] [r] [a]" } else { "[l] [Esc] [r]" };
+        let mut detailed = actions.clone();
+        detailed.push(Span::raw("  "));
+        detailed.push(Span::styled(detail, Style::default().fg(palette.secondary_fg)));
+        let detailed = Line::from(detailed);
+        let actions = Line::from(actions);
+        let line = if detailed.width() <= width {
+            detailed
+        } else if view.editable_geometry().is_none() {
+            Line::from(vec![Span::styled(compact, key), Span::raw("  "), Span::raw(detail)])
+        } else if actions.width() <= width {
+            actions
+        } else {
+            Line::styled(compact, key)
+        };
+        f.render_widget(Paragraph::new(line), row);
+        return;
+    }
     let quit = Style::default().fg(palette.danger_fg);
-    let shortcuts = Line::from(vec![
+    let mut shortcuts = vec![
         Span::styled("[q]", quit),
         Span::raw(language.text(" Quit ", " 離開 ")),
         Span::styled("[Up/Down/Wheel]", key),
@@ -9864,19 +11015,26 @@ fn draw_dashboard_footer(
         Span::raw(language.text(" Latest ", " 最新 ")),
         Span::styled("[e]", key),
         Span::raw(language.text(" Export logs", " 匯出紀錄")),
-    ]);
-    let width = usize::from(row.width);
+    ];
+    if view.available {
+        shortcuts.extend([
+            Span::raw("  "),
+            Span::styled("[l]", key),
+            Span::raw(language.text(" Layout", " 版面")),
+        ]);
+    }
+    let shortcuts = Line::from(shortcuts);
     let shortcuts_width = shortcuts.width();
     if width >= shortcuts_width {
         f.render_widget(Paragraph::new(shortcuts), row);
         draw_footer_version(f, row, palette, shortcuts_width + 1);
     } else {
-        let compact = "[q] [Up/Down/Wheel] [End] [e]";
-        let hints = if width >= terminal_cell_width(compact) {
-            compact
+        let (compact, tiny) = if view.available {
+            ("[q] [Up/Down/Wheel] [End] [e] [l]", "[q] [↑↓] [End] [e] [l]")
         } else {
-            "[q] [↑↓] [End] [e]"
+            ("[q] [Up/Down/Wheel] [End] [e]", "[q] [↑↓] [End] [e]")
         };
+        let hints = if width >= terminal_cell_width(compact) { compact } else { tiny };
         f.render_widget(Paragraph::new(Line::styled(hints, key)), row);
     }
 }

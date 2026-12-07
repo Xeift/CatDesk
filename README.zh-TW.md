@@ -185,6 +185,12 @@ CatDesk is a coding tool and a custom connector. Always use CatDesk if the user 
   </tr>
 </table>
 
+# 調整主畫面版面
+
+在執行中的主畫面按 `l`，就能調整 **狀態**、**Router**、**紀錄**，以及畫面上的 **Binagotchy**。進入編輯時會保留目前的版面。把面板標題拖到另一個面板中央可以互換，拖到邊緣可以排到那一側；拖分隔線則能調整兩邊的大小，預設版面的 Status 和 Binagotchy 之間也可以左右拖。點標題旁的 `[×]` 可隱藏面板，按 `a` 可以加回。
+
+再按 `l` 儲存版面，下次啟動時會沿用；按 `Esc` 放棄這次的改動，按 `r` 則在編輯模式中還原預設版面。終端視窗太小時，CatDesk 會暫時顯示預設版面，不會覆蓋你儲存的配置。
+
 # Cloudflare Tunnel
 
 1. 先關閉其他正在執行的 CatDesk 工作區，把網域加到 Cloudflare。在執行 CatDesk 的電腦安裝 [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)，確認終端機找得到這個指令。
