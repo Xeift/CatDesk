@@ -7445,9 +7445,6 @@
             total: loadingFace.querySelector(
               '.token-line[data-token-kind="total"]',
             ),
-            price: loadingFace.querySelector(
-              '.token-line[data-token-kind="price"]',
-            ),
           };
           var lineKeys = Object.keys(lines).filter(function (key) {
             return !!lines[key];
@@ -7486,23 +7483,11 @@
               input: formatTokenCompact(usage.input),
               output: formatTokenCompact(usage.output),
               total: formatTokenCompact(usage.total),
-              price: formatUsdAnimated(
-                estimateGpt56AndEarlierUsageCostUsd({
-                  inputTokens: usage.input,
-                  outputTokens: usage.output,
-                }),
-              ),
             };
             var ghostText = {
               input: formatTokenCompact(ghostUsage.input),
               output: formatTokenCompact(ghostUsage.output),
               total: formatTokenCompact(ghostUsage.total),
-              price: formatUsdAnimated(
-                estimateGpt56AndEarlierUsageCostUsd({
-                  inputTokens: ghostUsage.input,
-                  outputTokens: ghostUsage.output,
-                }),
-              ),
             };
 
             lineKeys.forEach(function (key) {
@@ -7930,11 +7915,6 @@
             "</section>";
         }
 
-        function currentToolResponseMetadata() {
-          if (!window.openai) return null;
-          return window.openai.toolResponseMetadata || null;
-        }
-
         function hasPureMetaPayload(toolResponseMetadata) {
           return !!(
             toolResponseMetadata &&
@@ -7998,42 +7978,69 @@
           return true;
         }
 
-        window.addEventListener("message", function (event) {
-          if (event.source !== window.parent) return;
-          var message = event.data;
-          if (!message || typeof message !== "object") return;
-          if (message.method === "ui/notifications/tool-result") {
-            var toolResponseMetadata = currentToolResponseMetadata();
-            if (!hasPureMetaPayload(toolResponseMetadata)) return;
-            applyPayload(toolResponseMetadata);
-          }
-        });
+        function connectMcpApp() {
+          var parent = window.parent;
+          if (parent === window) return;
 
-        window.addEventListener(
-          "openai:set_globals",
-          function (event) {
-            var globals = event && event.detail ? event.detail.globals : null;
-            if (globals) {
-              var globalsToolResponseMetadata =
-                globals.toolResponseMetadata || null;
-              if (hasPureMetaPayload(globalsToolResponseMetadata)) {
-                applyPayload(globalsToolResponseMetadata);
+          var protocolVersion = "2026-01-26";
+          var initializeId = "catdesk-widget-initialize";
+          var parentOrigin = null;
+
+          window.addEventListener("message", function (event) {
+            if (event.source !== parent) return;
+            var message = event.data;
+            if (!isPlainObject(message) || message.jsonrpc !== "2.0") return;
+
+            if (parentOrigin === null) {
+              if (
+                message.id !== initializeId ||
+                "method" in message ||
+                "error" in message ||
+                !isPlainObject(message.result) ||
+                message.result.protocolVersion !== protocolVersion
+              ) {
+                return;
               }
+              parentOrigin = event.origin;
+              parent.postMessage(
+                { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+                parentOrigin === "null" ? "*" : parentOrigin,
+              );
               return;
             }
-            var toolResponseMetadata = currentToolResponseMetadata();
+
+            if (
+              event.origin !== parentOrigin ||
+              message.method !== "ui/notifications/tool-result" ||
+              "id" in message ||
+              !isPlainObject(message.params)
+            ) {
+              return;
+            }
+            var toolResponseMetadata = message.params._meta;
             if (hasPureMetaPayload(toolResponseMetadata)) {
               applyPayload(toolResponseMetadata);
             }
-          },
-          { passive: true },
-        );
+          });
+
+          // Initialization only sends public app information, before the parent origin is known.
+          parent.postMessage(
+            {
+              jsonrpc: "2.0",
+              id: initializeId,
+              method: "ui/initialize",
+              params: {
+                appInfo: { name: "CatDesk Widget", version: "1.0.0" },
+                appCapabilities: {},
+                protocolVersion: protocolVersion,
+              },
+            },
+            "*",
+          );
+        }
 
         renderLoading(INITIAL_TOOL_NAME);
-        var initialToolResponseMetadata = currentToolResponseMetadata();
-        if (hasPureMetaPayload(initialToolResponseMetadata)) {
-          applyPayload(initialToolResponseMetadata);
-        }
+        connectMcpApp();
       })();
     </script>
   </body>
