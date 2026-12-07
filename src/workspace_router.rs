@@ -1002,33 +1002,68 @@ pub fn session_id_from_request(body: &Value) -> Option<&str> {
 pub(crate) struct RouterHealth {
     name: String,
     router: bool,
+    pub(crate) pid: u32,
     pub(crate) tunnel_provider: TunnelProvider,
     pub(crate) tunnel_status: TunnelStatus,
     pub(crate) public_url: Option<String>,
     pub(crate) tunnel_error: Option<String>,
 }
 
-pub(crate) async fn router_health(mcp_slug: &str) -> Option<RouterHealth> {
+pub(crate) async fn router_health(mcp_slug: &str) -> Result<RouterHealth, String> {
+    router_health_at(mcp_slug, ROUTER_PORT).await
+}
+
+async fn router_health_at(mcp_slug: &str, port: u16) -> Result<RouterHealth, String> {
     if mcp_slug.trim().is_empty() {
-        return None;
+        return Err("Router health probe requires a non-empty MCP slug".into());
     }
-    let url = format!("http://127.0.0.1:{ROUTER_PORT}/{mcp_slug}");
+    let url = format!("http://127.0.0.1:{port}/{mcp_slug}");
     let health: RouterHealth = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .ok()?
+        .map_err(|error| router_health_error("client setup", error, mcp_slug))?
         .get(url)
         .timeout(Duration::from_millis(500))
         .send()
         .await
-        .ok()?
+        .map_err(|error| router_health_error("request", error, mcp_slug))?
         .error_for_status()
-        .ok()?
+        .map_err(|error| router_health_error("HTTP response", error, mcp_slug))?
         .json()
         .await
-        .ok()?;
-    (health.name == "CatDesk" && health.router).then_some(health)
+        .map_err(|error| router_health_error("JSON response", error, mcp_slug))?;
+    if health.name != "CatDesk" || !health.router {
+        return Err("Health response did not identify a CatDesk Router".into());
+    }
+    Ok(health)
+}
+
+fn router_health_error(stage: &str, error: reqwest::Error, mcp_slug: &str) -> String {
+    use std::error::Error;
+
+    let error = error.without_url();
+    let mut detail = format!("Router health {stage} failed: {error}");
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        let message = source.to_string();
+        detail.push_str(": ");
+        if let Some(json) = source.downcast_ref::<serde_json::Error>()
+            && json.is_data()
+            && !message.starts_with("missing field `")
+        {
+            // A data error's Display can include an arbitrary response value.
+            detail.push_str(&format!(
+                "invalid JSON data at line {} column {}",
+                json.line(),
+                json.column()
+            ));
+        } else {
+            detail.push_str(&message);
+        }
+        cause = source.source();
+    }
+    detail.replace(mcp_slug, "[redacted]")
 }
 
 #[cfg(test)]
@@ -1094,6 +1129,79 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    async fn probe_fixture(
+        slug: &str,
+        status: axum::http::StatusCode,
+        body: &'static str,
+    ) -> Result<RouterHealth, String> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move || async move { (status, body) });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = router_health_at(slug, port).await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn router_health_preserves_pid_and_rejects_worker_identity() {
+        use axum::http::StatusCode;
+
+        let router = probe_fixture(
+            "test-secret-slug",
+            StatusCode::OK,
+            r#"{"name":"CatDesk","router":true,"pid":12345,"tunnelProvider":"cloudflare","tunnelStatus":"running"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(router.pid, 12345);
+        assert_eq!(router.tunnel_provider, TunnelProvider::Cloudflare);
+        let error = probe_fixture(
+            "test-secret-slug",
+            StatusCode::OK,
+            r#"{"name":"CatDesk","router":false,"pid":12345,"tunnelProvider":"cloudflare","tunnelStatus":"running"}"#,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("did not identify a CatDesk Router"));
+    }
+
+    #[tokio::test]
+    async fn router_health_failures_preserve_diagnostics_without_slug_or_body() {
+        use axum::http::StatusCode;
+
+        let slug = "test-secret-slug";
+        let http_error =
+            probe_fixture(slug, StatusCode::SERVICE_UNAVAILABLE, "private body marker")
+                .await
+                .unwrap_err();
+        assert!(http_error.contains("503"));
+        assert!(!http_error.contains(slug));
+        assert!(!http_error.contains("private body marker"));
+
+        let json_error = probe_fixture(
+            slug,
+            StatusCode::OK,
+            r#"{"name":"CatDesk","router":true,"pid":"private body marker"}"#,
+        )
+        .await
+        .unwrap_err();
+        assert!(json_error.contains("JSON response"));
+        assert!(json_error.contains("invalid JSON data"));
+        assert!(!json_error.contains(slug));
+        assert!(!json_error.contains("private body marker"));
+
+        // Keep the port bound without serving a response.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let error = router_health_at(slug, listener.local_addr().unwrap().port())
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(!error.contains(slug));
     }
 
     fn test_registry_path(name: &str) -> PathBuf {

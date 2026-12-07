@@ -17,6 +17,7 @@ mod mcp;
 mod ngrok;
 mod palette;
 mod process_runner;
+mod router_log;
 mod server;
 mod startup;
 mod state;
@@ -1680,7 +1681,23 @@ async fn run_catdesk() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     if std::env::args().any(|arg| arg == "--background-router") {
-        return run_background_router().await;
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            let pid = std::process::id();
+            if let Err(error) =
+                append_router_event("router-panic", &format!("pid={pid} error={panic}"))
+            {
+                eprintln!("Could not write Router log: {error}");
+            }
+            default_hook(panic);
+        }));
+        let result = run_background_router().await;
+        if let Err(error) = &result {
+            let pid = std::process::id();
+            let detail = router_error_chain(error.as_ref());
+            record_router_event("router-error", format!("pid={pid} error={detail}")).await;
+        }
+        return result;
     }
 
     let terminal_profile_enabled = macos_terminal_profile_enabled()?;
@@ -1838,7 +1855,7 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
     };
 
     let provider = state.lock().await.tunnel_provider;
-    let health = match ensure_background_router(&mcp_slug, provider).await {
+    let health = match ensure_background_router(&mcp_slug, provider, None).await {
         Ok(health) => health,
         Err(error) => {
             drop(client);
@@ -1856,6 +1873,7 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
     let heartbeat_workspace = workspace_root.clone();
     let heartbeat_mcp_slug = mcp_slug.clone();
     let heartbeat_state = state.clone();
+    let mut last_router_pid = health.pid;
     let heartbeat = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -1866,18 +1884,34 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                     .await
                     .ok()
                     .and_then(Result::ok);
-            let health = workspace_router::router_health(&heartbeat_mcp_slug)
-                .await
-                .filter(|health| health.tunnel_provider == provider);
-            let router_needs_restart = health.as_ref().is_none_or(|health| {
-                provider == TunnelProvider::Ngrok && health.tunnel_status == TunnelStatus::Stopped
-            });
+            let (health, trigger) = match workspace_router::router_health(&heartbeat_mcp_slug).await
+            {
+                Ok(health) if health.tunnel_provider == provider => {
+                    last_router_pid = health.pid;
+                    let trigger = (provider == TunnelProvider::Ngrok
+                        && health.tunnel_status == TunnelStatus::Stopped)
+                        .then(|| match &health.tunnel_error {
+                            Some(error) => format!("ngrok tunnel stopped: {error}"),
+                            None => "ngrok tunnel stopped".into(),
+                        });
+                    (Some(health), trigger)
+                }
+                Ok(health) => (
+                    None,
+                    Some(format!(
+                        "Router health reported {} instead of {}",
+                        health.tunnel_provider.label(),
+                        provider.label()
+                    )),
+                ),
+                Err(error) => (None, Some(error)),
+            };
             {
                 let mut app = heartbeat_state.lock().await;
                 app.dashboard_routing = dashboard;
                 apply_router_health(&mut app, health);
             }
-            if router_needs_restart
+            if let Some(trigger) = trigger
                 && let Some(start_lock) =
                     tokio::task::spawn_blocking(workspace_router::acquire_router_start_lock)
                         .await
@@ -1885,7 +1919,14 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                         .and_then(Result::ok)
             {
                 let _start_lock = start_lock;
-                if let Ok(health) = ensure_background_router(&heartbeat_mcp_slug, provider).await {
+                let restart = RouterRestart {
+                    previous_pid: last_router_pid,
+                    trigger,
+                };
+                if let Ok(health) =
+                    ensure_background_router(&heartbeat_mcp_slug, provider, Some(restart)).await
+                {
+                    last_router_pid = health.pid;
                     apply_router_health(&mut *heartbeat_state.lock().await, Some(health));
                 }
             }
@@ -1927,9 +1968,91 @@ fn apply_router_health(app: &mut AppState, health: Option<workspace_router::Rout
     }
 }
 
+struct RouterRestart {
+    previous_pid: u32,
+    trigger: String,
+}
+
+fn redact_router_credentials(detail: &str, secrets: &[&str]) -> String {
+    let mut secrets = secrets.to_vec();
+    secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut detail = detail.to_string();
+    for secret in secrets.into_iter().filter(|secret| !secret.is_empty()) {
+        detail = detail.replace(secret, "[redacted]");
+    }
+    detail
+}
+
+fn router_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        detail.push_str(": ");
+        detail.push_str(&error.to_string());
+        source = error.source();
+    }
+    detail
+}
+
+fn append_router_event(event: &str, detail: &str) -> std::io::Result<()> {
+    if let Ok(config) = load_app_config() {
+        let secrets = [
+            config.mcp_slug.as_deref(),
+            config.ngrok_authtoken.as_deref(),
+            config.cloudflare_tunnel_token.as_deref(),
+        ];
+        let secrets: Vec<_> = secrets.into_iter().flatten().collect();
+        router_log::append(event, &redact_router_credentials(detail, &secrets))
+    } else {
+        router_log::append(event, detail)
+    }
+}
+
+async fn record_router_event(event: &'static str, detail: String) {
+    match tokio::task::spawn_blocking(move || append_router_event(event, &detail)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("Could not write Router log: {error}"),
+        Err(error) => eprintln!("Router log task failed: {error}"),
+    }
+}
+
+fn launch_background_router() -> std::io::Result<(
+    u32,
+    tokio::task::JoinHandle<std::io::Result<std::process::ExitStatus>>,
+)> {
+    let executable = std::env::current_exe()?;
+    let mut child = tokio::process::Command::new(executable)
+        .arg("--background-router")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child
+        .id()
+        .ok_or_else(|| std::io::Error::other("Router process did not expose a PID"))?;
+
+    // The Router records errors itself and can outlive the starting Worker;
+    // it must not depend on a stderr pipe whose reader lives in that Worker.
+    // While this Worker is alive, collect the exit status and reap the child.
+    let exit = tokio::spawn(async move {
+        let result = child.wait().await;
+        match &result {
+            Ok(status) => {
+                record_router_event("router-exited", format!("pid={pid} status={status}")).await;
+            }
+            Err(error) => {
+                record_router_event("router-wait-failed", format!("pid={pid} error={error}")).await;
+            }
+        }
+        result
+    });
+    Ok((pid, exit))
+}
+
 async fn ensure_background_router(
     mcp_slug: &str,
     provider: TunnelProvider,
+    restart: Option<RouterRestart>,
 ) -> std::io::Result<workspace_router::RouterHealth> {
     let check_provider = |health: workspace_router::RouterHealth| {
         if health.tunnel_provider != provider {
@@ -1940,37 +2063,101 @@ async fn ensure_background_router(
             Ok(health)
         }
     };
-    if let Some(health) = workspace_router::router_health(mcp_slug).await {
-        return check_provider(health);
-    }
 
-    let executable = std::env::current_exe()?;
-    let mut child = std::process::Command::new(executable)
-        .arg("--background-router")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    // The caller holds the shared startup lock. Recheck before recording a
+    // restart so a second Worker never logs the same replacement attempt.
+    let first_probe_error = match workspace_router::router_health(mcp_slug).await {
+        Ok(health) => return check_provider(health),
+        Err(error) => error,
+    };
+    let (attempt_event, ready_event, failed_event, previous_pid, trigger) = match restart {
+        Some(restart) => (
+            "router-restart-attempt",
+            "router-restart-ready",
+            "router-restart-failed",
+            format!(" old_pid={}", restart.previous_pid),
+            restart.trigger,
+        ),
+        None => (
+            "router-start-attempt",
+            "router-start-ready",
+            "router-start-failed",
+            String::new(),
+            first_probe_error.clone(),
+        ),
+    };
+    let probe = if trigger == first_probe_error {
+        String::new()
+    } else {
+        format!(" probe_error={first_probe_error:?}")
+    };
+    let worker_pid = std::process::id();
+    let provider_name = provider.label();
+    record_router_event(
+        attempt_event,
+        format!("worker_pid={worker_pid}{previous_pid} provider={provider_name} trigger={trigger:?}{probe}"),
+    )
+    .await;
 
-    for _ in 0..300 {
-        if let Some(health) = workspace_router::router_health(mcp_slug).await {
-            return check_provider(health);
+    let (pid, exit) = match launch_background_router() {
+        Ok(child) => child,
+        Err(error) => {
+            record_router_event(
+                failed_event,
+                format!("worker_pid={worker_pid}{previous_pid} error={error}"),
+            )
+            .await;
+            return Err(error);
         }
-        if let Some(status) = child.try_wait()? {
-            let hint = match provider {
-                TunnelProvider::Ngrok => "; check ngrok credentials and domain",
-                TunnelProvider::Cloudflare => "; check whether port 3200 is in use",
-            };
-            return Err(std::io::Error::other(format!(
-                "CatDesk background router exited during startup ({status}){hint}"
-            )));
+    };
+    let mut last_probe_error = first_probe_error;
+    let result = async {
+        for _ in 0..300 {
+            match workspace_router::router_health(mcp_slug).await {
+                Ok(health) => return check_provider(health),
+                Err(error) => last_probe_error = error,
+            }
+            if exit.is_finished() {
+                let status = exit.await.map_err(std::io::Error::other)??;
+                return Err(std::io::Error::other(format!(
+                    "CatDesk background router exited during startup ({status}); last probe: {last_probe_error}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out waiting for the CatDesk background router to start; last probe: {last_probe_error}"),
+        ))
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "timed out waiting for the CatDesk background router to start",
-    ))
+    .await;
+
+    match &result {
+        Ok(health) => {
+            record_router_event(
+                ready_event,
+                format!(
+                    "worker_pid={worker_pid}{previous_pid} new_pid={} spawned_pid={pid}",
+                    health.pid
+                ),
+            )
+            .await;
+        }
+        Err(error) => {
+            record_router_event(
+                failed_event,
+                format!("worker_pid={worker_pid}{previous_pid} spawned_pid={pid} error={error}"),
+            )
+            .await;
+        }
+    }
+    result
+}
+
+async fn check_router_clients_for_shutdown() -> std::io::Result<bool> {
+    tokio::task::spawn_blocking(workspace_router::has_live_router_clients)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
@@ -2007,6 +2194,9 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
             let probe = cloudflare::PublicProbe::new();
             router = server::with_cloudflare_probe(router, &probe);
             if let Err(error) = cloudflare::start(state.clone(), probe).await {
+                let pid = std::process::id();
+                record_router_event("router-tunnel-error", format!("pid={pid} error={error}"))
+                    .await;
                 let mut app = state.lock().await;
                 app.tunnel_status = Some(TunnelStatus::Stopped);
                 app.tunnel_error = Some(error);
@@ -2027,18 +2217,24 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if provider == TunnelProvider::Ngrok
-                    && !state_for_shutdown.lock().await.tunnel_is_running()
-                {
-                    break;
+                if provider == TunnelProvider::Ngrok {
+                    let stopped = {
+                        let app = state_for_shutdown.lock().await;
+                        (!app.tunnel_is_running()).then(|| app.tunnel_error.clone())
+                    };
+                    if let Some(error) = stopped {
+                        let pid = std::process::id();
+                        let detail = match error {
+                            Some(error) => {
+                                format!("pid={pid} reason=ngrok tunnel stopped error={error}")
+                            }
+                            None => format!("pid={pid} reason=ngrok tunnel stopped"),
+                        };
+                        record_router_event("router-stopping", detail).await;
+                        break;
+                    }
                 }
-                let has_clients =
-                    tokio::task::spawn_blocking(workspace_router::has_live_router_clients)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or(false);
-                if !has_clients {
+                if !matches!(check_router_clients_for_shutdown().await, Ok(true)) {
                     let startup_lock =
                         tokio::task::spawn_blocking(workspace_router::acquire_router_start_lock)
                             .await
@@ -2047,18 +2243,18 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(startup_lock) = startup_lock else {
                         continue;
                     };
-                    let has_clients =
-                        tokio::task::spawn_blocking(workspace_router::has_live_router_clients)
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or(false);
-                    if !has_clients {
-                        *shutdown_lock_for_wait
-                            .lock()
-                            .expect("router shutdown lock poisoned") = Some(startup_lock);
-                        break;
-                    }
+                    let reason = match check_router_clients_for_shutdown().await {
+                        Ok(true) => continue,
+                        Ok(false) => "no live workspaces".into(),
+                        Err(error) => format!("workspace client check failed: {error}"),
+                    };
+                    *shutdown_lock_for_wait
+                        .lock()
+                        .expect("router shutdown lock poisoned") = Some(startup_lock);
+                    let pid = std::process::id();
+                    record_router_event("router-stopping", format!("pid={pid} reason={reason}"))
+                        .await;
+                    break;
                 }
             }
         })
@@ -6136,6 +6332,17 @@ mod tests {
     }
 
     #[test]
+    fn router_log_error_redaction_preserves_nonsecret_diagnostics() {
+        let detail = "Connection refused for /secret-slug/mcp; token=long-secret-token";
+        let masked =
+            super::redact_router_credentials(detail, &["secret", "secret-slug", "long-secret-token"]);
+        assert_eq!(
+            masked,
+            "Connection refused for /[redacted]/mcp; token=[redacted]"
+        );
+    }
+
+    #[test]
     fn exported_log_filename_includes_utc_offset() {
         let utc = time::OffsetDateTime::from_unix_timestamp(0).expect("unix epoch");
         assert_eq!(
@@ -6977,7 +7184,7 @@ async fn run_tunnel_settings(
     let _start_lock = tokio::task::spawn_blocking(workspace_router::acquire_router_start_lock).await??;
     let slug = state.lock().await.mcp_slug.clone();
     if tokio::task::spawn_blocking(workspace_router::has_live_router_clients).await??
-        || workspace_router::router_health(&slug).await.is_some()
+        || workspace_router::router_health(&slug).await.is_ok()
     {
         return Err(std::io::Error::other(busy).into());
     }
