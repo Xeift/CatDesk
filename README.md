@@ -15,11 +15,11 @@ This is an independent open-source project and is not affiliated with or endorse
 
 # Why CatDesk?
 
-Codex has a very generous weekly quota (reset usage frequently) compared to Antigravity (good at good morning) and Claude Code (RIP 5h quota 💀), that's why we love OpenAI so much.
+Codex ~~has a very generous weekly quota and resets usage frequently~~ (maybe not anymore) compared to Antigravity ~~who's good at good morning~~ (now Neon is AGI) and Claude Code ~~RIP 5h quota 💀~~ (now Opus 5.5 is better and has a more generous quota lol). That's why we love OpenAI so much.
 
 <p align="center">
   <img src="docs/images/codex_2x_usage.png" alt="Codex reset usage frequently🙏" width="700"><br>
-  <em>Codex reset usage frequently🙏</em>
+  <em>Codex used to reset usage frequently🙏</em>
 </p>
 
 However, the quota runs out very quickly if you work on a large project.
@@ -38,19 +38,40 @@ Here's the solution: most people with a Plus subscription do not use even 10% of
 That's the idea behind CatDesk! It gives ChatGPT Web tools like `write` and `run_command` to edit files on your computer.
 
 <p align="center">
-  <img src="docs/images/thinking_usage_limits.png" alt="ChatGPT reasoning usage limits for GPT-5.5, GPT-5.6 and GPT-6" width="900"><br>
-  <em>GPT-5.5: <a href="https://web.archive.org/web/20260519111010/https://help.openai.com/en/articles/11909943-gpt-55-in-chatgpt">3,000 messages/week</a><br>
-  GPT-5.6: <a href="https://web.archive.org/web/20260710134918/https://help.openai.com/en/articles/20001354-gpt-56-in-chatgpt">"existing ChatGPT limits"</a>, unclear but we have never hit the limit<br>
-  GPT-6 Astra: <a href="https://web.archive.org/web/20260916192117/https://help.openai.com/en/articles/20001354-gpt-56-and-gpt-6-pro-in-chatgpt">not available for Plus in Chat mode</a></em>
+  <img src="docs/images/thinking_usage_limits.png" alt="ChatGPT reasoning usage limits for GPT-5.5, GPT-5.6 and GPT-6" width="700"><br>
+  <em>GPT-5.5 Era: <a href="https://web.archive.org/web/20260519111010/https://help.openai.com/en/articles/11909943-gpt-55-in-chatgpt#:~:text=If%20you%E2%80%99re%20on%20Plus%20or%20Business%2C%20you%20can%20manually%20select%20GPT%2D5.5%20Thinking%20from%20the%20model%20picker%20with%20a%20usage%20limit%20of%20up%20to%203%2C000%20messages%20per%20week.">3,000 messages/week</a><br>
+  GPT-5.6 Era: <a href="https://web.archive.org/web/20260710134918/https://help.openai.com/en/articles/20001354-gpt-56-in-chatgpt#:~:text=Usage%20limits-,GPT%2D5.6%20uses%20the%20existing%20ChatGPT%20limits%20for%20automatic%20reasoning%2C%20manually%20selected%20reasoning%2C%20and%20Pro.,-Limits%20depend%20on">existing ChatGPT limits</a><br>
+  GPT-6 Sol Era: <a href="https://web.archive.org/web/20261007214140/https://help.openai.com/en/articles/20001354-gpt-6-and-other-models-in-chatgpt#:~:text=If%20you%20reach%20a%20Thinking%20limit%2C%20ChatGPT%20may%20continue%20with%20another%20available%20model.">unknown</a><br>
+  GPT-6.2 Sol Era: <a href="https://web.archive.org/web/20261203192300/https://help.openai.com/en/articles/20001354-gpt-6-and-other-models-in-chatgpt#:~:text=If%20you%20reach%20a%20Thinking%20limit%2C%20ChatGPT%20may%20continue%20with%20another%20available%20model.">unknown</a><br>
+  Chat/Work Merge: <a href="https://web.archive.org/web/20261101052227/https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits#:~:text=Starting%20in%20December%2C%20Plus%2C%20Pro%2C%20and%20Business%20plans%E2%80%99%20usage%20allowance%20will%20be%20shared%20across%20ChatGPT%20and%20Codex">consume Work/Codex usage</a></em>
 </p>
 
 > [!NOTE]
-> Although custom connectors are a valid and normal official feature of ChatGPT Chat mode, which is totally fine to use and will not lead to a ban, I believe OpenAI will eventually kill this kind of tool because of the lack of compute. It will probably:
+> ~~Although custom connectors are a valid and normal official feature of ChatGPT Chat mode, which is totally fine to use and will not lead to a ban, I believe OpenAI will eventually kill this kind of tool because of the lack of compute. It will probably:~~
 >
-> - Introduce usage limits for custom connectors
-> - Merge Chat and Work Mode, with no separate limits anymore
+> - ~~Introduce usage limits for custom connectors~~
+> - ~~Merge Chat and Work Mode, with no separate limits anymore~~
 >
-> There have been some signs recently. For example, the reasoning time for GPT-5.6 Sol High has been reduced from 102 mins → 25 mins, and GPT-6 Sol/Astra are not being added to Chat mode for Plus users (at least for now). I believe this kind of project will not last long (maybe until the end of 2026?), but I'll try my best to maintain CatDesk in the meantime.
+> ~~There have been some signs recently. For example, the reasoning time for GPT-5.6 Sol High has been reduced from 102 mins → 25 mins, and GPT-6 Sol/Astra are not being added to Chat mode for Plus users (at least for now). I believe this kind of project will not last long (maybe until the end of 2026?), but I'll try my best to maintain CatDesk in the meantime.~~
+> 
+> Update: OpenAI actually announced on Nov 1st that they will merge Chat and Work starting in December. So, Thinking mode in Chat will no longer have separate usage limits. The table below shows the new usage limits: 
+>
+> **Consumes Work/Codex usage?**
+>
+> | Chat model / mode | Before Dec 2026 | After Dec 2026 |
+> | --- | :---: | :---: |
+> | GPT-6.2 Sol (Instant) | ❌ | ❌ |
+> | GPT-6.2 Sol (Thinking) | ❌ | ✅ |
+> | GPT-6 Sol (Instant) | ❌ | ❌ |
+> | GPT-6 Sol (Thinking) | ❌ | ✅ |
+> | GPT-6 Astra (Pro) | ❌ | ❓ |
+> | GPT-5.6 Sol (Instant) | ❌ | ❌ |
+> | GPT-5.6 Sol (Thinking) | ❌ | ✅ |
+> | GPT-5.6 Sol (Pro) | ❌ | ❓ |
+> 
+> So, if you're building complex systems, **I'd strongly recommend switching to Dots instead of using ChatGPT + CatDesk**. Dots' subagents have separate usage limits, and you can even create GPT-6/6.2 Astra Ultra subagents. You can also use **Dots + CatDesk**. I've been using this for a good while.
+> 
+> Instant is still good for quick prototyping or doing simple tasks (maybe centering a div lol). But for complex systems, I recommend NOT wasting your time on Instant. The CoT is too short, so it can't understand complex stuff. Trust me.
 
 # How does this work?
 

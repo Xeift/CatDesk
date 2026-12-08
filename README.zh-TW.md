@@ -15,11 +15,11 @@
 
 # 為什麼要用 CatDesk？
 
-跟 Antigravity（很會 Good Morning）和 Claude Code（5 小時額度上香\|/）相比，Codex 的週額度真的便宜大碗（還經常重置），這也是我們愛 OpenAI 的原因。
+跟 Antigravity ~~（很會 Good Morning）~~（現在 Neon 已經是 AGI 了）和 Claude Code ~~（5 小時額度上香\|/）~~（現在 Opus 5.5 更強，額度也更大方 lol）相比，Codex ~~的週額度真的便宜大碗（還經常重置）~~（現在可能不再是這樣了）。這也是我們愛 OpenAI 的原因。
 
 <p align="center">
   <img src="docs/images/codex_2x_usage.png" alt="Codex reset usage frequently🙏" width="700"><br>
-  <em>Codex 常常重置用量🙏</em>
+  <em>Codex 以前常常重置用量🙏</em>
 </p>
 
 但如果你跑大型的專案，額度還是燒很快。
@@ -38,19 +38,40 @@
 這就是 CatDesk 的思路！它會把 `write`、`run_command` 這類工具接到 ChatGPT 網頁版，讓 ChatGPT 可以直接改你電腦上的檔案。
 
 <p align="center">
-  <img src="docs/images/thinking_usage_limits.png" alt="ChatGPT reasoning usage limits for GPT-5.5, GPT-5.6 and GPT-6" width="900"><br>
-  <em>GPT-5.5：<a href="https://web.archive.org/web/20260519111010/https://help.openai.com/en/articles/11909943-gpt-55-in-chatgpt">每週 3,000 則訊息</a><br>
-  GPT-5.6：<a href="https://web.archive.org/web/20260710134918/https://help.openai.com/en/articles/20001354-gpt-56-in-chatgpt">「沿用現有 ChatGPT 額度限制」</a>，實際上限不明，但我們從沒撞過上限<br>
-  GPT-6 Astra：<a href="https://web.archive.org/web/20260916192117/https://help.openai.com/en/articles/20001354-gpt-56-and-gpt-6-pro-in-chatgpt">Plus 使用者目前無法在 Chat 模式使用</a></em>
+  <img src="docs/images/thinking_usage_limits.png" alt="ChatGPT reasoning usage limits for GPT-5.5, GPT-5.6 and GPT-6" width="700"><br>
+  <em>GPT-5.5 時期： <a href="https://web.archive.org/web/20260519111010/https://help.openai.com/en/articles/11909943-gpt-55-in-chatgpt#:~:text=If%20you%E2%80%99re%20on%20Plus%20or%20Business%2C%20you%20can%20manually%20select%20GPT%2D5.5%20Thinking%20from%20the%20model%20picker%20with%20a%20usage%20limit%20of%20up%20to%203%2C000%20messages%20per%20week.">每週 3,000 則訊息</a><br>
+  GPT-5.6 時期： <a href="https://web.archive.org/web/20260710134918/https://help.openai.com/en/articles/20001354-gpt-56-in-chatgpt#:~:text=Usage%20limits-,GPT%2D5.6%20uses%20the%20existing%20ChatGPT%20limits%20for%20automatic%20reasoning%2C%20manually%20selected%20reasoning%2C%20and%20Pro.,-Limits%20depend%20on">沿用現有 ChatGPT 額度限制</a><br>
+  GPT-6 Sol 時期： <a href="https://web.archive.org/web/20261007214140/https://help.openai.com/en/articles/20001354-gpt-6-and-other-models-in-chatgpt#:~:text=If%20you%20reach%20a%20Thinking%20limit%2C%20ChatGPT%20may%20continue%20with%20another%20available%20model.">未知</a><br>
+  GPT-6.2 Sol 時期： <a href="https://web.archive.org/web/20261203192300/https://help.openai.com/en/articles/20001354-gpt-6-and-other-models-in-chatgpt#:~:text=If%20you%20reach%20a%20Thinking%20limit%2C%20ChatGPT%20may%20continue%20with%20another%20available%20model.">未知</a><br>
+  Chat/Work 合併： <a href="https://web.archive.org/web/20261101052227/https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-usage-limits#:~:text=Starting%20in%20December%2C%20Plus%2C%20Pro%2C%20and%20Business%20plans%E2%80%99%20usage%20allowance%20will%20be%20shared%20across%20ChatGPT%20and%20Codex">消耗 Work/Codex 額度</a></em>
 </p>
 
 > [!NOTE]
-> Custom Connector 本來就是 ChatGPT Chat mode 官方支援的正常功能，用它完全沒問題，也不會因為這樣被 ban。不過我覺得 OpenAI 最後很可能會因為算力不足最終砍了這類工具。可能的做法：
+> ~~Custom Connector 本來就是 ChatGPT Chat mode 官方支援的正常功能，用它完全沒問題，也不會因為這樣被 ban。不過我覺得 OpenAI 最後很可能會因為算力不足最終砍了這類工具。可能的做法：~~
 >
-> - 對 Custom Connector 加上用量限制
-> - 把 Chat 和 Work 模式合併，不再分別計算額度
+> - ~~對 Custom Connector 加上用量限制~~
+> - ~~把 Chat 和 Work 模式合併，不再分別計算額度~~
 >
-> 最近其實隱約有些跡象。例如 GPT-5.6 Sol High 的 reasoning time 從 102 分鐘縮到 25 分鐘，GPT-6 Sol/Astra 也沒有開放給 Plus 使用者在 Chat 模式用（至少目前如此）。我覺得這類專案大概撐不了太久（可能 2026 年底？），但在那之前我會盡我所能維護 CatDesk。
+> ~~最近其實隱約有些跡象。例如 GPT-5.6 Sol High 的 reasoning time 從 102 分鐘縮到 25 分鐘，GPT-6 Sol/Astra 也沒有開放給 Plus 使用者在 Chat 模式用（至少目前如此）。我覺得這類專案大概撐不了太久（可能 2026 年底？），但在那之前我會盡我所能維護 CatDesk。~~
+>
+> 更新：OpenAI 居然真的在 11 月 1 日宣布，從 12 月起將合併 Chat 和 Work 模式。所以 Chat 的 Thinking 模式將不再有獨立額度。新的額度計算方式如下表：
+>
+> **是否消耗 Work/Codex 額度？**
+>
+> | Chat 模型 / 模式 | 2026 年 12 月前 | 2026 年 12 月起 |
+> | --- | :---: | :---: |
+> | GPT-6.2 Sol (Instant) | ❌ | ❌ |
+> | GPT-6.2 Sol (Thinking) | ❌ | ✅ |
+> | GPT-6 Sol (Instant) | ❌ | ❌ |
+> | GPT-6 Sol (Thinking) | ❌ | ✅ |
+> | GPT-6 Astra (Pro) | ❌ | ❓ |
+> | GPT-5.6 Sol (Instant) | ❌ | ❌ |
+> | GPT-5.6 Sol (Thinking) | ❌ | ✅ |
+> | GPT-5.6 Sol (Pro) | ❌ | ❓ |
+>
+> 所以，如果你在開發複雜的系統，**我強烈建議改用 Dots，別再用 ChatGPT + CatDesk**。Dots 的 subagent 有獨立額度，你甚至可以建立 GPT-6/6.2 Astra Ultra subagent。你也可以用 **Dots + CatDesk**，我自己已經這樣用了好一陣子。
+>
+> Instant 還是很適合快速做個 prototype 或處理一些簡單的任務（比如讓 div 置中 lol）。但如果是複雜的系統，我建議不要浪費時間在 Instant 上。它的 CoT 太短，沒辦法理解複雜的東西。相信我。
 
 # CatDesk 如何運作？
 
