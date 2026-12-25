@@ -25,6 +25,7 @@ pub struct LogEntry {
     pub time: String,
     pub level: &'static str,
     pub message: String,
+    pub(crate) dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
 }
 
 /// MCP request flow rendered as a single timeline line.
@@ -632,6 +633,7 @@ pub enum ServerUiEvent {
     Log {
         level: &'static str,
         message: String,
+        dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
     },
 }
 
@@ -1172,6 +1174,15 @@ impl AppState {
     }
 
     pub fn log(&mut self, level: &'static str, message: String) {
+        self.log_for_session(level, message, None);
+    }
+
+    pub(crate) fn log_for_session(
+        &mut self,
+        level: &'static str,
+        message: String,
+        dashboard_session: Option<crate::workspace_router::DashboardSessionKey>,
+    ) {
         let now = now_hms();
         let id = self.next_log_id;
         self.next_log_id = self.next_log_id.checked_add(1).expect("log id exhausted");
@@ -1180,6 +1191,7 @@ impl AppState {
             time: now,
             level,
             message,
+            dashboard_session,
         });
         if self.logs.len() > 500 {
             self.logs.remove(0);
@@ -1403,8 +1415,12 @@ impl AppState {
             ServerUiEvent::BeginFlowClose { flow_id } => {
                 self.begin_flow_close(&flow_id);
             }
-            ServerUiEvent::Log { level, message } => {
-                self.log(level, message);
+            ServerUiEvent::Log {
+                level,
+                message,
+                dashboard_session,
+            } => {
+                self.log_for_session(level, message, dashboard_session);
             }
         }
     }

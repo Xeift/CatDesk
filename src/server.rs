@@ -2107,16 +2107,16 @@ mod tests {
             workspace_action_secret: new_workspace_action_secret(),
         };
 
-        let response = post_mcp(
-            State(server_state),
-            mcp_request_body("server/discover", json!({})),
-        )
-        .await;
+        let mut request: Value = serde_json::from_slice(&mcp_request_body("server/discover", json!({}))).unwrap();
+        request["params"]["_meta"]["openai/session"] = json!("log-session-test");
+        let response = post_mcp(State(server_state), Bytes::from(serde_json::to_vec(&request).unwrap())).await;
         assert_eq!(response.status(), StatusCode::OK);
 
+        let expected_session = Some(workspace_router::dashboard_session_key("log-session-test"));
         let mut messages = Vec::new();
         while let Ok(event) = ui_rx.try_recv() {
-            if let ServerUiEvent::Log { message, .. } = event {
+            if let ServerUiEvent::Log { message, dashboard_session, .. } = event {
+                assert_eq!(dashboard_session, expected_session);
                 messages.push(message);
             }
         }
@@ -4661,12 +4661,13 @@ async fn route_workspace_tool_call(
 
     {
         let mut app = s.app.lock().await;
-        app.log(
+        app.log_for_session(
             "INFO",
             format!(
                 "Routed ChatGPT session {} to workspace {} on local port {}",
                 session_id, target.workspace, target.port
             ),
+            Some(workspace_router::dashboard_session_key(session_id)),
         );
     }
 
@@ -4700,6 +4701,7 @@ async fn post_mcp_inner(
         Err(e) => {
             let _ = s.ui_events.send(ServerUiEvent::Log {
                 level: "ERROR",
+                dashboard_session: None,
                 message: format!(
                     "← JSON-RPC parse error bytes={} message={}",
                     body_bytes.len(),
@@ -4716,6 +4718,7 @@ async fn post_mcp_inner(
     if !body.is_object() {
         let _ = s.ui_events.send(ServerUiEvent::Log {
             level: "ERROR",
+            dashboard_session: None,
             message: "← JSON-RPC invalid request: expected a single message object".into(),
         });
         return jsonrpc_error_response(
@@ -4728,6 +4731,8 @@ async fn post_mcp_inner(
     let _ = s.ui_events.send(ServerUiEvent::IncrementRequestCount);
     let _ = s.ui_events.send(ServerUiEvent::SetRemoteConnected(true));
 
+    let dashboard_session = workspace_router::session_id_from_request(&body)
+        .map(workspace_router::dashboard_session_key);
     let has_method = body.get("method").and_then(Value::as_str).is_some();
     if !has_method {
         let kind = if body.get("result").is_some() {
@@ -4743,6 +4748,7 @@ async fn post_mcp_inner(
         };
         let _ = s.ui_events.send(ServerUiEvent::Log {
             level: "INFO",
+            dashboard_session,
             message: format!(
                 "→ POST {mcp_path} non-request JSON-RPC id={} kind={kind}",
                 request_id(&body)
@@ -4766,8 +4772,6 @@ async fn post_mcp_inner(
 
     let request_summary = summarize_request(&body);
     let request_flow_event = request_flow_label(&body);
-    let dashboard_session = workspace_router::session_id_from_request(&body)
-        .map(workspace_router::dashboard_session_key);
 
     let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
         flow_id: STATELESS_FLOW_ID.to_string(),
@@ -4782,6 +4786,7 @@ async fn post_mcp_inner(
         Err(e) => {
             let _ = s.ui_events.send(ServerUiEvent::Log {
                 level: "ERROR",
+                dashboard_session,
                 message: format!(
                     "← {request_summary} invalid-request message={}",
                     truncate_log_text(&e.to_string(), 240)
@@ -4826,12 +4831,14 @@ async fn post_mcp_inner(
 
     let _ = s.ui_events.send(ServerUiEvent::Log {
         level: "INFO",
+        dashboard_session,
         message: format!("→ POST {mcp_path} {request_summary}"),
     });
 
     if let Err(response) = validate_modern_request(&body, headers) {
         let _ = s.ui_events.send(ServerUiEvent::Log {
             level: "ERROR",
+            dashboard_session,
             message: format!("← POST {mcp_path} {request_summary} validation-error"),
         });
         return response;
@@ -4992,6 +4999,7 @@ async fn post_mcp_inner(
         let response_summary = summarize_response(&body, resp_json);
         let _ = s.ui_events.send(ServerUiEvent::Log {
             level: "INFO",
+            dashboard_session,
             message: format!("← POST {mcp_path} {response_summary}"),
         });
     }
@@ -5050,6 +5058,7 @@ async fn delete_mcp(State(s): State<ServerState>) -> Response<Body> {
     });
     let _ = s.ui_events.send(ServerUiEvent::Log {
         level: "INFO",
+        dashboard_session: None,
         message: "DELETE mcp endpoint: stateless reset".to_string(),
     });
     Response::builder()

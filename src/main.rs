@@ -6398,6 +6398,67 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_log_rows_follow_their_session_colors() {
+        use super::{ServerUiEvent, workspace_router};
+
+        let workspace = std::env::temp_dir().join(format!("catdesk-log-colors-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(
+            3201, workspace.to_string_lossy().into_owned(), workspace.join("config.toml"),
+        ).unwrap();
+        app.is_returning_user = true;
+        app.workspace_worker = true;
+        app.ui_language = UiLanguage::English;
+        let first = workspace_router::dashboard_session_key("log-session-a");
+        let second = workspace_router::dashboard_session_key("log-session-b");
+        for (session, level, message) in [
+            (first, "INFO", "first session log ".repeat(10)),
+            (second, "ERROR", "second session log".to_owned()),
+        ] {
+            app.apply_server_ui_event(ServerUiEvent::Log {
+                level,
+                message,
+                dashboard_session: Some(session),
+            });
+        }
+        app.log("WARN", "system log".to_owned());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 42)).unwrap();
+        let mut log_view = None;
+        terminal.draw(|frame| {
+            draw_ui(
+                frame, &app, 0, true, &mut log_view, None, None, false, &HashMap::new(),
+                &mut UsageAnimationState::default(), None,
+            );
+        }).unwrap();
+        let log_view = log_view.unwrap();
+        let buffer = terminal.backend().buffer();
+        for (index, session) in [first, second].into_iter().enumerate() {
+            let id = app.logs[index].id;
+            let color = super::dashboard_session_color(session);
+            let mut rows = 0;
+            for (row, _) in log_view.visible_log_ids.iter().enumerate().filter(|(_, log_id)| **log_id == id) {
+                rows += 1;
+                let y = log_view.area.y + 1 + row as u16;
+                for x in log_view.area.x + 1..log_view.area.right() - 1 {
+                    let cell = &buffer[(x, y)];
+                    if cell.symbol() != " " {
+                        assert_eq!(cell.fg, color, "session {index} log row {row}");
+                    }
+                }
+            }
+            assert!(rows >= if index == 0 { 2 } else { 1 });
+        }
+        let row = log_view.visible_log_ids.iter().position(|id| *id == app.logs[2].id).unwrap();
+        let x = log_view.area.x + 1;
+        let y = log_view.area.y + 1 + row as u16;
+        assert_eq!(buffer[(x + 1, y)].fg, TUI_PALETTE.muted_fg);
+        assert_eq!(buffer[(x + 10, y)].fg, TUI_PALETTE.warning_fg);
+        assert_eq!(buffer[(x + 16, y)].fg, TUI_PALETTE.primary_fg);
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
     fn router_log_error_redaction_preserves_nonsecret_diagnostics() {
         let detail = "Connection refused for /secret-slug/mcp; token=long-secret-token";
         let masked =
@@ -6437,6 +6498,7 @@ mod tests {
             time: "12:34:56".into(),
             level: "INFO",
             message: "MCP Server URL: https://example.ngrok.app/secret/mcp".into(),
+            dashboard_session: None,
         }];
 
         let path = export_logs_to_dir(&logs, &root).expect("export logs");
@@ -11133,11 +11195,14 @@ fn draw_ui(
         let message_width = log_content_width.saturating_sub(LOG_PREFIX_WIDTH).max(1);
         let mut log_rows: Vec<(u64, ListItem<'static>)> = Vec::new();
         for entry in &app.logs {
-            let color = match entry.level {
+            let session_color = entry.dashboard_session.map(dashboard_session_color);
+            let time_color = session_color.unwrap_or(palette.muted_fg);
+            let level_color = session_color.unwrap_or(match entry.level {
                 "ERROR" => palette.danger_fg,
                 "WARN" => palette.warning_fg,
                 _ => palette.muted_fg,
-            };
+            });
+            let message_color = session_color.unwrap_or(palette.primary_fg);
             let message = mask_secret_log_message(
                 &entry.message,
                 log_secret_revealed_until.contains_key(&entry.id),
@@ -11149,15 +11214,15 @@ fn draw_ui(
                     ListItem::new(Line::from(vec![
                         Span::styled(
                             format!(" {} ", entry.time),
-                            Style::default().fg(palette.muted_fg),
+                            Style::default().fg(time_color),
                         ),
-                        Span::styled(format!("{:5} ", entry.level), Style::default().fg(color)),
-                        Span::styled(line, Style::default().fg(palette.primary_fg)),
+                        Span::styled(format!("{:5} ", entry.level), Style::default().fg(level_color)),
+                        Span::styled(line, Style::default().fg(message_color)),
                     ]))
                 } else {
                     ListItem::new(Line::from(vec![
                         Span::raw(" ".repeat(LOG_PREFIX_WIDTH)),
-                        Span::styled(line, Style::default().fg(palette.primary_fg)),
+                        Span::styled(line, Style::default().fg(message_color)),
                     ]))
                 };
                 log_rows.push((entry.id, item));
