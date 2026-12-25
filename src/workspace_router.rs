@@ -1017,7 +1017,8 @@ pub(crate) struct RouterHealth {
     router: bool,
     pub(crate) pid: u32,
     pub(crate) tunnel_provider: TunnelProvider,
-    pub(crate) tunnel_status: TunnelStatus,
+    pub(crate) local_only: bool,
+    pub(crate) tunnel_status: Option<TunnelStatus>,
     pub(crate) public_url: Option<String>,
     pub(crate) tunnel_error: Option<String>,
 }
@@ -1048,6 +1049,9 @@ async fn router_health_at(mcp_slug: &str, port: u16) -> Result<RouterHealth, Str
         .map_err(|error| router_health_error("JSON response", error, mcp_slug))?;
     if health.name != "CatDesk" || !health.router {
         return Err("Health response did not identify a CatDesk Router".into());
+    }
+    if health.local_only == health.tunnel_status.is_some() {
+        return Err("CatDesk Router reported a tunnel status inconsistent with its mode".into());
     }
     Ok(health)
 }
@@ -1167,20 +1171,36 @@ mod tests {
         let router = probe_fixture(
             "test-secret-slug",
             StatusCode::OK,
-            r#"{"name":"CatDesk","router":true,"pid":12345,"tunnelProvider":"cloudflare","tunnelStatus":"running"}"#,
+            r#"{"name":"CatDesk","router":true,"pid":12345,"tunnelProvider":"cloudflare","localOnly":false,"tunnelStatus":"running"}"#,
         )
         .await
         .unwrap();
         assert_eq!(router.pid, 12345);
         assert_eq!(router.tunnel_provider, TunnelProvider::Cloudflare);
+        assert!(!router.local_only);
+        assert_eq!(router.tunnel_status, Some(TunnelStatus::Running));
         let error = probe_fixture(
             "test-secret-slug",
             StatusCode::OK,
-            r#"{"name":"CatDesk","router":false,"pid":12345,"tunnelProvider":"cloudflare","tunnelStatus":"running"}"#,
+            r#"{"name":"CatDesk","router":false,"pid":12345,"tunnelProvider":"cloudflare","localOnly":false,"tunnelStatus":"running"}"#,
         )
         .await
         .unwrap_err();
         assert!(error.contains("did not identify a CatDesk Router"));
+    }
+
+    #[tokio::test]
+    async fn router_health_accepts_local_only_without_a_tunnel() {
+        let router = probe_fixture(
+            "test-secret-slug",
+            axum::http::StatusCode::OK,
+            r#"{"name":"CatDesk","router":true,"pid":12345,"tunnelProvider":"ngrok","localOnly":true,"tunnelStatus":null}"#,
+        )
+        .await
+        .unwrap();
+        assert!(router.local_only);
+        assert_eq!(router.tunnel_status, None);
+        assert!(router.public_url.is_none());
     }
 
     #[tokio::test]

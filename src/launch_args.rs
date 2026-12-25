@@ -3,24 +3,36 @@ use crate::state::{Mode, ToolMode};
 pub(crate) const USAGE: &str = "\
 Usage:
   catdesk
-  catdesk --headless --mode <computer|browser|both> --access <read-write|read-only>
+  catdesk --headless --mode <computer|browser|both> --access <read-write|read-only> [--local-only]
   catdesk --help
 
-Headless mode requires an existing tunnel configuration and explicit choices for
---mode and --access. Run it from the workspace or set WORKSPACE_ROOT.";
+Headless mode requires explicit choices for --mode and --access. Without
+--local-only, it requires an existing tunnel configuration. Use --local-only
+with your own tunnel or proxy. Run it from the workspace or set WORKSPACE_ROOT.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Launch {
     Interactive,
-    BackgroundRouter,
+    BackgroundRouter {
+        local_only: bool,
+    },
     Help,
-    Headless { mode: Mode, access: ToolMode },
+    Headless {
+        mode: Mode,
+        access: ToolMode,
+        local_only: bool,
+    },
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Launch, String> {
     let options = match args {
         [] => return Ok(Launch::Interactive),
-        [flag] if flag == "--background-router" => return Ok(Launch::BackgroundRouter),
+        [flag] if flag == "--background-router" => {
+            return Ok(Launch::BackgroundRouter { local_only: false });
+        }
+        [flag, option] if flag == "--background-router" && option == "--local-only" => {
+            return Ok(Launch::BackgroundRouter { local_only: true });
+        }
         [flag] if flag == "--help" => return Ok(Launch::Help),
         [flag, help] if flag == "--headless" && help == "--help" => return Ok(Launch::Help),
         [flag, options @ ..] if flag == "--headless" => options,
@@ -29,6 +41,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Launch, String> {
 
     let mut mode = None;
     let mut access = None;
+    let mut local_only = false;
     let mut options = options.iter();
     while let Some(option) = options.next() {
         match option.as_str() {
@@ -61,6 +74,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Launch, String> {
                     }
                 });
             }
+            "--local-only" if local_only => {
+                return Err("--local-only can only be specified once.".into());
+            }
+            "--local-only" => local_only = true,
             _ => return Err(format!("Unexpected headless argument: {option}")),
         }
     }
@@ -68,6 +85,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Launch, String> {
     Ok(Launch::Headless {
         mode: mode.ok_or("Headless mode requires --mode.")?,
         access: access.ok_or("Headless mode requires --access.")?,
+        local_only,
     })
 }
 
@@ -84,7 +102,11 @@ mod tests {
         assert_eq!(parse_args(&[]), Ok(Launch::Interactive));
         assert_eq!(
             parse_args(&["--background-router"]),
-            Ok(Launch::BackgroundRouter)
+            Ok(Launch::BackgroundRouter { local_only: false })
+        );
+        assert_eq!(
+            parse_args(&["--background-router", "--local-only"]),
+            Ok(Launch::BackgroundRouter { local_only: true })
         );
         assert_eq!(parse_args(&["--help"]), Ok(Launch::Help));
         assert_eq!(parse_args(&["--headless", "--help"]), Ok(Launch::Help));
@@ -105,11 +127,45 @@ mod tests {
                     parse_args(&["--headless", "--access", access, "--mode", mode]),
                     Ok(Launch::Headless {
                         mode: expected_mode,
-                        access: expected_access
+                        access: expected_access,
+                        local_only: false,
                     }),
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_only_is_an_explicit_headless_option() {
+        assert_eq!(
+            parse_args(&[
+                "--headless",
+                "--local-only",
+                "--mode",
+                "both",
+                "--access",
+                "read-only"
+            ]),
+            Ok(Launch::Headless {
+                mode: Mode::Both,
+                access: ToolMode::ReadOnly,
+                local_only: true,
+            })
+        );
+        assert!(parse_args(&["--local-only"]).is_err());
+        assert!(parse_args(&["--headless", "--local-only"]).is_err());
+        assert!(
+            parse_args(&[
+                "--headless",
+                "--mode",
+                "computer",
+                "--access",
+                "read-write",
+                "--local-only",
+                "--local-only",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

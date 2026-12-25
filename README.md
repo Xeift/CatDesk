@@ -216,6 +216,14 @@ catdesk --headless --mode computer --access read-write
 
 Headless mode runs without a TUI or prompts. Specify both `--mode` (`computer`, `browser`, or `both`) and `--access` (`read-write` or `read-only`) each time. No choice is inferred or saved. Headless browser control is available on Linux and macOS. Select a browser in interactive CatDesk first and start that browser with a local remote debugging port before launching headless CatDesk; it does not open a browser for you.
 
+To use your own authenticated reverse proxy or tunnel instead, add `--local-only`:
+
+```sh
+catdesk --headless --mode computer --access read-write --local-only
+```
+
+No existing tunnel configuration is required. The shared Router listens on `127.0.0.1:3200` and routes sessions to workspaces as usual, without launching ngrok or Cloudflare. As in normal startup, specifying `PORT` instead runs a standalone workspace on that port. The existing secret MCP path is `/<mcpSlug>/mcp`; CatDesk creates and saves `mcpSlug` in `~/.catdesk/config.toml` if necessary, and reuses it on restart. Keep it private and configure your own proxy to forward to that endpoint. All workspaces using the shared Router must use the same tunnel mode; stop them before switching between local-only and tunneled startup.
+
 Keep the process running through your own launcher or service manager. On Windows, a [Task Scheduler action](https://learn.microsoft.com/en-us/windows/win32/taskschd/execaction) can run `catdesk.exe` directly with the same arguments and the workspace as its **Start in** directory. CatDesk does not install a service or change Windows startup settings. Stop a foreground run with Ctrl+C; on Unix you can also send SIGTERM.
 
 Use one running Workspace for unattended binding of new ChatGPT conversations. With multiple Workers, a new conversation still needs a workspace selection in an interactive CatDesk TUI.

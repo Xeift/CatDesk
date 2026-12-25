@@ -216,6 +216,14 @@ catdesk --headless --mode computer --access read-write
 
 Headless 啟動不開 TUI，也不會跳出選單。每次都要指定 `--mode`（`computer`、`browser` 或 `both`）與 `--access`（`read-write` 或 `read-only`），CatDesk 不會猜測或儲存這兩個選項。Headless 瀏覽器控制支援 Linux 和 macOS。先在互動模式選好瀏覽器，再讓該瀏覽器開啟本機遠端除錯連接埠。Headless CatDesk 不會替你開瀏覽器。
 
+若要使用自己的身分驗證反向代理或隧道，可加上 `--local-only`：
+
+```sh
+catdesk --headless --mode computer --access read-write --local-only
+```
+
+不需要既有隧道設定。共享 Router 會監聽 `127.0.0.1:3200`，維持原有的 Workspace 與 Session 路由功能，但不啟動 ngrok 或 Cloudflare。與一般啟動相同，若指定 `PORT`，則在該連接埠執行獨立 Workspace。原有的秘密 MCP 路徑為 `/<mcpSlug>/mcp`；必要時 CatDesk 會產生 `mcpSlug` 並儲存至 `~/.catdesk/config.toml`，重啟後繼續使用。請妥善保管，並將自己的代理設定為轉發至該端點。共用 Router 的 Workspace 必須使用相同隧道模式；切換 local-only 與隧道模式前，請先停止所有 Workspace。
+
 可以交給自己的啟動器或服務管理工具。在 Windows，可用[工作排程器](https://learn.microsoft.com/en-us/windows/win32/taskschd/execaction)直接執行 `catdesk.exe`、帶入同樣參數，並把「開始位置」設為 Workspace。CatDesk 不會安裝服務或變更 Windows 開機設定。在終端機前景執行時可按 Ctrl+C 關閉；Unix 也可以送出 SIGTERM。
 
 要讓新 ChatGPT 對話自動綁定，請只啟動一個 Workspace。有多個 Worker 時，新對話仍需要在其中一個 CatDesk TUI 選工作區。

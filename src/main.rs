@@ -1704,7 +1704,7 @@ async fn run_catdesk(launch: launch_args::Launch) -> Result<(), Box<dyn std::err
     // An error means a provider was already installed, which is equally fine.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    if launch == launch_args::Launch::BackgroundRouter {
+    if let launch_args::Launch::BackgroundRouter { local_only } = launch {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic| {
             let pid = std::process::id();
@@ -1715,7 +1715,7 @@ async fn run_catdesk(launch: launch_args::Launch) -> Result<(), Box<dyn std::err
             }
             default_hook(panic);
         }));
-        let result = run_background_router().await;
+        let result = run_background_router(local_only).await;
         if let Err(error) = &result {
             let pid = std::process::id();
             let detail = router_error_chain(error.as_ref());
@@ -1724,8 +1724,13 @@ async fn run_catdesk(launch: launch_args::Launch) -> Result<(), Box<dyn std::err
         return result;
     }
 
-    if let launch_args::Launch::Headless { mode, access } = launch {
-        return headless::run(mode, access).await.map_err(Into::into);
+    if let launch_args::Launch::Headless {
+        mode,
+        access,
+        local_only,
+    } = launch
+    {
+        return headless::run(mode, access, local_only).await.map_err(Into::into);
     }
 
     let terminal_profile_enabled = macos_terminal_profile_enabled()?;
@@ -1869,7 +1874,10 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
     let start_lock = tokio::task::spawn_blocking(workspace_router::acquire_router_start_lock)
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))??;
-    let workspace_root = { state.lock().await.workspace_root.clone() };
+    let (workspace_root, local_only) = {
+        let app = state.lock().await;
+        (app.workspace_root.clone(), app.local_only)
+    };
     let client = tokio::task::spawn_blocking({
         let root = workspace_root.clone();
         move || workspace_router::register_router_client(&root)
@@ -1880,7 +1888,7 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
     let mcp_slug = {
         let mut app = state.lock().await;
         let config = load_app_config()?;
-        if app.tunnel_provider != config.tunnel_provider {
+        if !local_only && app.tunnel_provider != config.tunnel_provider {
             return Err(std::io::Error::other(
                 "Tunnel provider changed while CatDesk was starting; restart CatDesk",
             ));
@@ -1888,12 +1896,16 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
         if let Some(mcp_slug) = config.mcp_slug {
             app.mcp_slug = mcp_slug;
         }
-        app.persist_state_with_log();
+        if local_only {
+            app.persist_state()?;
+        } else {
+            app.persist_state_with_log();
+        }
         app.mcp_slug.clone()
     };
 
     let provider = state.lock().await.tunnel_provider;
-    let health = match ensure_background_router(&mcp_slug, provider, None).await {
+    let health = match ensure_background_router(&mcp_slug, provider, local_only, None).await {
         Ok(health) => health,
         Err(error) => {
             drop(client);
@@ -1924,10 +1936,11 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                     .and_then(Result::ok);
             let (health, trigger) = match workspace_router::router_health(&heartbeat_mcp_slug).await
             {
-                Ok(health) if health.tunnel_provider == provider => {
+                Ok(health) if health.local_only == local_only
+                    && (local_only || health.tunnel_provider == provider) => {
                     last_router_pid = health.pid;
-                    let trigger = (provider == TunnelProvider::Ngrok
-                        && health.tunnel_status == TunnelStatus::Stopped)
+                    let trigger = (!local_only && provider == TunnelProvider::Ngrok
+                        && health.tunnel_status == Some(TunnelStatus::Stopped))
                         .then(|| match &health.tunnel_error {
                             Some(error) => format!("ngrok tunnel stopped: {error}"),
                             None => "ngrok tunnel stopped".into(),
@@ -1938,8 +1951,8 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                     None,
                     Some(format!(
                         "Router health reported {} instead of {}",
-                        health.tunnel_provider.label(),
-                        provider.label()
+                        if health.local_only { "local-only" } else { health.tunnel_provider.label() },
+                        if local_only { "local-only" } else { provider.label() }
                     )),
                 ),
                 Err(error) => (None, Some(error)),
@@ -1962,7 +1975,7 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                     trigger,
                 };
                 if let Ok(health) =
-                    ensure_background_router(&heartbeat_mcp_slug, provider, Some(restart)).await
+                    ensure_background_router(&heartbeat_mcp_slug, provider, local_only, Some(restart)).await
                 {
                     last_router_pid = health.pid;
                     apply_router_health(&mut *heartbeat_state.lock().await, Some(health));
@@ -1991,7 +2004,7 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
 
 fn apply_router_health(app: &mut AppState, health: Option<workspace_router::RouterHealth>) {
     if let Some(health) = health {
-        app.tunnel_status = Some(health.tunnel_status);
+        app.tunnel_status = health.tunnel_status;
         app.public_url = health.public_url.filter(|_| app.tunnel_is_running());
         if app.tunnel_error != health.tunnel_error
             && let Some(error) = &health.tunnel_error
@@ -2054,7 +2067,7 @@ async fn record_router_event(event: &'static str, detail: String) {
     }
 }
 
-fn launch_background_router() -> std::io::Result<(
+fn launch_background_router(local_only: bool) -> std::io::Result<(
     u32,
     tokio::task::JoinHandle<std::io::Result<std::process::ExitStatus>>,
 )> {
@@ -2065,6 +2078,9 @@ fn launch_background_router() -> std::io::Result<(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if local_only {
+        command.arg("--local-only");
+    }
     #[cfg(windows)]
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command.spawn()?;
@@ -2093,10 +2109,15 @@ fn launch_background_router() -> std::io::Result<(
 async fn ensure_background_router(
     mcp_slug: &str,
     provider: TunnelProvider,
+    local_only: bool,
     restart: Option<RouterRestart>,
 ) -> std::io::Result<workspace_router::RouterHealth> {
-    let check_provider = |health: workspace_router::RouterHealth| {
-        if health.tunnel_provider != provider {
+    let check_mode = |health: workspace_router::RouterHealth| {
+        if health.local_only != local_only {
+            Err(std::io::Error::other(
+                "Quit all CatDesk workspaces before switching between local-only and tunneled mode",
+            ))
+        } else if !local_only && health.tunnel_provider != provider {
             Err(std::io::Error::other(
                 "Quit all CatDesk workspaces before switching tunnel providers",
             ))
@@ -2108,7 +2129,7 @@ async fn ensure_background_router(
     // The caller holds the shared startup lock. Recheck before recording a
     // restart so a second Worker never logs the same replacement attempt.
     let first_probe_error = match workspace_router::router_health(mcp_slug).await {
-        Ok(health) => return check_provider(health),
+        Ok(health) => return check_mode(health),
         Err(error) => error,
     };
     let (attempt_event, ready_event, failed_event, previous_pid, trigger) = match restart {
@@ -2133,14 +2154,14 @@ async fn ensure_background_router(
         format!(" probe_error={first_probe_error:?}")
     };
     let worker_pid = std::process::id();
-    let provider_name = provider.label();
+    let provider_name = if local_only { "local-only" } else { provider.label() };
     record_router_event(
         attempt_event,
         format!("worker_pid={worker_pid}{previous_pid} provider={provider_name} trigger={trigger:?}{probe}"),
     )
     .await;
 
-    let (pid, exit) = match launch_background_router() {
+    let (pid, exit) = match launch_background_router(local_only) {
         Ok(child) => child,
         Err(error) => {
             record_router_event(
@@ -2155,7 +2176,7 @@ async fn ensure_background_router(
     let result = async {
         for _ in 0..300 {
             match workspace_router::router_health(mcp_slug).await {
-                Ok(health) => return check_provider(health),
+                Ok(health) => return check_mode(health),
                 Err(error) => last_probe_error = error,
             }
             if exit.is_finished() {
@@ -2201,13 +2222,14 @@ async fn check_router_clients_for_shutdown() -> std::io::Result<bool> {
         .map_err(std::io::Error::other)?
 }
 
-async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_background_router(local_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let workspace_root = std::env::current_dir()?.to_string_lossy().into_owned();
     let app = AppState::new(workspace_router::ROUTER_PORT, workspace_root)?;
     let state: SharedState = Arc::new(Mutex::new(app));
     {
         let mut app = state.lock().await;
         app.workspace_router = true;
+        app.local_only = local_only;
         app.persist_state_with_log();
     }
 
@@ -2225,22 +2247,24 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
         app.server_running = true;
         app.log("INFO", "Background workspace router started".into());
     }
-    match provider {
-        TunnelProvider::Ngrok => ngrok::start(state.clone())
-            .await
-            .map_err(|error| std::io::Error::other(format!(
-                "background router could not start ngrok: {error}"
-            )))?,
-        TunnelProvider::Cloudflare => {
-            let probe = cloudflare::PublicProbe::new();
-            router = server::with_cloudflare_probe(router, &probe);
-            if let Err(error) = cloudflare::start(state.clone(), probe).await {
-                let pid = std::process::id();
-                record_router_event("router-tunnel-error", format!("pid={pid} error={error}"))
-                    .await;
-                let mut app = state.lock().await;
-                app.tunnel_status = Some(TunnelStatus::Stopped);
-                app.tunnel_error = Some(error);
+    if !local_only {
+        match provider {
+            TunnelProvider::Ngrok => ngrok::start(state.clone())
+                .await
+                .map_err(|error| std::io::Error::other(format!(
+                    "background router could not start ngrok: {error}"
+                )))?,
+            TunnelProvider::Cloudflare => {
+                let probe = cloudflare::PublicProbe::new();
+                router = server::with_cloudflare_probe(router, &probe);
+                if let Err(error) = cloudflare::start(state.clone(), probe).await {
+                    let pid = std::process::id();
+                    record_router_event("router-tunnel-error", format!("pid={pid} error={error}"))
+                        .await;
+                    let mut app = state.lock().await;
+                    app.tunnel_status = Some(TunnelStatus::Stopped);
+                    app.tunnel_error = Some(error);
+                }
             }
         }
     }
@@ -2258,7 +2282,7 @@ async fn run_background_router() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if provider == TunnelProvider::Ngrok {
+                if !local_only && provider == TunnelProvider::Ngrok {
                     let stopped = {
                         let app = state_for_shutdown.lock().await;
                         (!app.tunnel_is_running()).then(|| app.tunnel_error.clone())
@@ -8792,9 +8816,9 @@ async fn start_services(
         }
     };
 
-    let (workspace_root, workspace_worker) = {
+    let (workspace_root, workspace_worker, local_only) = {
         let app = state.lock().await;
-        (app.workspace_root.clone(), app.workspace_worker)
+        (app.workspace_root.clone(), app.workspace_worker, app.local_only)
     };
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -8829,7 +8853,7 @@ async fn start_services(
         }
     }
 
-    if !workspace_worker && let Err(error) = ngrok::start(state.clone()).await {
+    if !local_only && !workspace_worker && let Err(error) = ngrok::start(state.clone()).await {
         let mut app = state.lock().await;
         app.log("ERROR", format!("ngrok: {error}"));
         app.tunnel_status = Some(TunnelStatus::Stopped);

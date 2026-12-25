@@ -15,7 +15,7 @@ use crate::{
 
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(crate) async fn run(mode: Mode, access: ToolMode) -> io::Result<()> {
+pub(crate) async fn run(mode: Mode, access: ToolMode, local_only: bool) -> io::Result<()> {
     let config = load_app_config()?;
     let explicit_port = match std::env::var("PORT") {
         Ok(value) => Some(
@@ -28,7 +28,7 @@ pub(crate) async fn run(mode: Mode, access: ToolMode) -> io::Result<()> {
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(invalid_input(error)),
     };
-    validate_config(&config, explicit_port)?;
+    validate_config(&config, explicit_port, local_only)?;
 
     let workspace = workspace_root_from_env()?;
     if !Path::new(&workspace).is_dir() {
@@ -50,12 +50,17 @@ pub(crate) async fn run(mode: Mode, access: ToolMode) -> io::Result<()> {
     )?;
     app.mode = mode;
     app.tool_mode = access;
+    app.local_only = local_only;
+    if local_only && explicit_port.is_some() {
+        // Persist a newly generated MCP slug so the proxy URL survives restarts.
+        app.persist_state()?;
+    }
     if let Some((browsers, selected)) = existing_browser {
         app.detected_browsers = browsers;
         app.selected_browser = Some(selected);
     }
     let state = Arc::new(Mutex::new(app));
-    let result = serve(&state, &config, shutdown).await;
+    let result = serve(&state, &config, shutdown, local_only).await;
     stop_workspace_services(&state).await;
     if result.is_ok() {
         println!("CatDesk stopped.");
@@ -67,7 +72,14 @@ fn invalid_input(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
 }
 
-fn validate_config(config: &AppConfig, explicit_port: Option<u16>) -> io::Result<()> {
+fn validate_config(
+    config: &AppConfig,
+    explicit_port: Option<u16>,
+    local_only: bool,
+) -> io::Result<()> {
+    if local_only {
+        return Ok(());
+    }
     let configured = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
     if config.tunnel_provider == TunnelProvider::Cloudflare && explicit_port.is_some() {
         return Err(invalid_input(
@@ -188,6 +200,7 @@ async fn serve(
     state: &SharedState,
     config: &AppConfig,
     shutdown: impl Future<Output = ()>,
+    local_only: bool,
 ) -> io::Result<()> {
     prepare_shared_workspace_router(state.clone()).await?;
     let (ui_tx, mut ui_rx) = unbounded_channel();
@@ -204,13 +217,29 @@ async fn serve(
                 .unwrap_or("CatDesk could not start its MCP server.");
             return Err(safe_error(message, &app, config));
         }
+        if local_only {
+            println!(
+                "CatDesk ready (headless, local-only): {} | {} | {}",
+                app.workspace_root,
+                app.mode.label(),
+                app.tool_mode.label(),
+            );
+            println!(
+                "MCP endpoint: http://127.0.0.1:{}/<mcpSlug>/mcp (see ~/.catdesk/config.toml for mcpSlug)",
+                if app.workspace_worker {
+                    workspace_router::ROUTER_PORT
+                } else {
+                    app.port
+                },
+            );
+        }
     }
 
     let mut status_poll = tokio::time::interval(Duration::from_millis(250));
     status_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let readiness_timeout = tokio::time::sleep(TUNNEL_READY_TIMEOUT);
     tokio::pin!(shutdown, readiness_timeout);
-    let mut ready = false;
+    let mut ready = local_only;
     let mut previous_status = None;
     loop {
         tokio::select! {
@@ -248,7 +277,7 @@ async fn serve(
                             config.tunnel_provider.label(),
                         )));
                     }
-                } else if previous_status != app.tunnel_status {
+                } else if !local_only && previous_status != app.tunnel_status {
                     previous_status = app.tunnel_status;
                     if let Some(status) = app.tunnel_status {
                         eprintln!("{} tunnel: {status:?}", config.tunnel_provider.label());
@@ -270,22 +299,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_only_requires_no_tunnel_or_existing_slug() {
+        let mut config = AppConfig::default();
+        assert!(validate_config(&config, None, true).is_ok());
+        assert!(validate_config(&config, Some(3201), true).is_ok());
+        config.tunnel_provider = TunnelProvider::Cloudflare;
+        assert!(validate_config(&config, None, true).is_ok());
+        assert!(validate_config(&config, Some(3201), true).is_ok());
+    }
+
+    #[test]
     fn requires_the_selected_provider_to_be_configured() {
         let mut config = AppConfig::default();
-        assert!(validate_config(&config, None).is_err());
+        assert!(validate_config(&config, None, false).is_err());
 
         config.mcp_slug = Some("test-slug".into());
         config.ngrok_authtoken = Some("token".into());
-        assert!(validate_config(&config, None).is_err());
+        assert!(validate_config(&config, None, false).is_err());
 
         config.ngrok_domain = Some("example.test".into());
-        assert!(validate_config(&config, None).is_ok());
+        assert!(validate_config(&config, None, false).is_ok());
 
         config.tunnel_provider = TunnelProvider::Cloudflare;
-        assert!(validate_config(&config, None).is_err());
+        assert!(validate_config(&config, None, false).is_err());
         config.cloudflare_hostname = Some("example.test".into());
         config.cloudflare_tunnel_token = Some("token".into());
-        assert!(validate_config(&config, None).is_ok());
-        assert!(validate_config(&config, Some(3200)).is_err());
+        assert!(validate_config(&config, None, false).is_ok());
+        assert!(validate_config(&config, Some(3200), false).is_err());
     }
 }

@@ -1140,6 +1140,7 @@ async fn health(State(s): State<ServerState>) -> Json<Value> {
             .canonicalize().unwrap_or_else(|_| std::path::PathBuf::from(&app.workspace_root))
             .to_string_lossy().to_string(),
         "tunnelProvider": app.tunnel_provider,
+        "localOnly": app.local_only,
         "tunnelStatus": app.tunnel_status,
         "publicUrl": app.public_url,
         "tunnelError": app.tunnel_error,
