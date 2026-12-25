@@ -216,6 +216,8 @@ catdesk --headless --mode computer --access read-write
 
 Headless mode runs without a TUI or prompts. Specify both `--mode` (`computer`, `browser`, or `both`) and `--access` (`read-write` or `read-only`) each time. No choice is inferred or saved. Headless browser control is available on Linux and macOS. Select a browser in interactive CatDesk first and start that browser with a local remote debugging port before launching headless CatDesk; it does not open a browser for you.
 
+During ngrok startup, CatDesk retries temporary network failures up to five times within a 90-second total deadline. Invalid credentials, certificates, and configuration errors stop immediately.
+
 To use your own authenticated reverse proxy or tunnel instead, add `--local-only`:
 
 ```sh

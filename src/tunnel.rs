@@ -29,6 +29,7 @@ impl TunnelProvider {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TunnelStatus {
     Starting,
+    Retrying,
     Running,
     Stopped,
 }
@@ -36,7 +37,7 @@ pub(crate) enum TunnelStatus {
 impl TunnelStatus {
     pub(crate) const fn link_status(self) -> Option<bool> {
         match self {
-            Self::Starting => None,
+            Self::Starting | Self::Retrying => None,
             Self::Running => Some(true),
             Self::Stopped => Some(false),
         }
@@ -44,7 +45,10 @@ impl TunnelStatus {
 }
 
 pub(crate) enum TunnelTask {
-    Ngrok(JoinHandle<()>),
+    Ngrok {
+        task: JoinHandle<()>,
+        stop: oneshot::Sender<()>,
+    },
     Cloudflare {
         task: JoinHandle<()>,
         stop: oneshot::Sender<()>,
@@ -54,11 +58,7 @@ pub(crate) enum TunnelTask {
 impl TunnelTask {
     pub(crate) async fn stop(self) {
         match self {
-            Self::Ngrok(task) => {
-                task.abort();
-                let _ = task.await;
-            }
-            Self::Cloudflare { task, stop } => {
+            Self::Ngrok { task, stop } | Self::Cloudflare { task, stop } => {
                 let _ = stop.send(());
                 let _ = task.await;
             }

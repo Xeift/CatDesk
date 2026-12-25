@@ -237,10 +237,17 @@ async fn serve(
 
     let mut status_poll = tokio::time::interval(Duration::from_millis(250));
     status_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let readiness_timeout = tokio::time::sleep(TUNNEL_READY_TIMEOUT);
+    let readiness_budget = if !local_only && config.tunnel_provider == TunnelProvider::Ngrok {
+        // Allow one Router heartbeat to observe the result of the bounded startup.
+        crate::ngrok::STARTUP_TIMEOUT + Duration::from_secs(5)
+    } else {
+        TUNNEL_READY_TIMEOUT
+    };
+    let readiness_timeout = tokio::time::sleep(readiness_budget);
     tokio::pin!(shutdown, readiness_timeout);
     let mut ready = local_only;
     let mut previous_status = None;
+    let mut previous_retry_notice = None;
     loop {
         tokio::select! {
             biased;
@@ -268,6 +275,18 @@ async fn serve(
                         );
                         if app.chatgpt_connector_refresh_required {
                             eprintln!("Refresh the existing CatDesk connector in ChatGPT for this version.");
+                        }
+                    } else if config.tunnel_provider == TunnelProvider::Ngrok
+                        && matches!(app.tunnel_status, Some(TunnelStatus::Starting | TunnelStatus::Retrying))
+                    {
+                        if previous_status != app.tunnel_status || previous_retry_notice != app.tunnel_error {
+                            previous_status = app.tunnel_status;
+                            previous_retry_notice = app.tunnel_error.clone();
+                            if let Some(error) = &app.tunnel_error {
+                                eprintln!("{error}");
+                            } else {
+                                eprintln!("ngrok tunnel: Connecting");
+                            }
                         }
                     } else if let Some(error) = &app.tunnel_error {
                         return Err(safe_error(error, &app, config));

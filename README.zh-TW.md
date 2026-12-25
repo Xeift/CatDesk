@@ -216,6 +216,8 @@ catdesk --headless --mode computer --access read-write
 
 Headless 啟動不開 TUI，也不會跳出選單。每次都要指定 `--mode`（`computer`、`browser` 或 `both`）與 `--access`（`read-write` 或 `read-only`），CatDesk 不會猜測或儲存這兩個選項。Headless 瀏覽器控制支援 Linux 和 macOS。先在互動模式選好瀏覽器，再讓該瀏覽器開啟本機遠端除錯連接埠。Headless CatDesk 不會替你開瀏覽器。
 
+ngrok 啟動時，CatDesk 會在 90 秒總時限內對暫時性網路錯誤最多重試五次。認證失敗、憑證無效或設定錯誤會立即停止。
+
 若要使用自己的身分驗證反向代理或隧道，可加上 `--local-only`：
 
 ```sh

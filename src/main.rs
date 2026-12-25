@@ -1939,13 +1939,9 @@ async fn prepare_shared_workspace_router(state: SharedState) -> std::io::Result<
                 Ok(health) if health.local_only == local_only
                     && (local_only || health.tunnel_provider == provider) => {
                     last_router_pid = health.pid;
-                    let trigger = (!local_only && provider == TunnelProvider::Ngrok
-                        && health.tunnel_status == Some(TunnelStatus::Stopped))
-                        .then(|| match &health.tunnel_error {
-                            Some(error) => format!("ngrok tunnel stopped: {error}"),
-                            None => "ngrok tunnel stopped".into(),
-                        });
-                    (Some(health), trigger)
+                    // The ngrok supervisor owns startup retries. Restart only
+                    // when Router health fails, not while its tunnel starts or stops.
+                    (Some(health), None)
                 }
                 Ok(health) => (
                     None,
@@ -2009,7 +2005,12 @@ fn apply_router_health(app: &mut AppState, health: Option<workspace_router::Rout
         if app.tunnel_error != health.tunnel_error
             && let Some(error) = &health.tunnel_error
         {
-            app.log("ERROR", format!("{} Tunnel: {error}", health.tunnel_provider.label()));
+            let level = if health.tunnel_status == Some(TunnelStatus::Retrying) {
+                "WARN"
+            } else {
+                "ERROR"
+            };
+            app.log(level, format!("{} Tunnel: {error}", health.tunnel_provider.label()));
         }
         app.tunnel_error = health.tunnel_error;
     } else {
@@ -2285,7 +2286,8 @@ async fn run_background_router(local_only: bool) -> Result<(), Box<dyn std::erro
                 if !local_only && provider == TunnelProvider::Ngrok {
                     let stopped = {
                         let app = state_for_shutdown.lock().await;
-                        (!app.tunnel_is_running()).then(|| app.tunnel_error.clone())
+                        (app.ngrok_started_once && app.tunnel_status == Some(TunnelStatus::Stopped))
+                            .then(|| app.tunnel_error.clone())
                     };
                     if let Some(error) = stopped {
                         let pid = std::process::id();
@@ -6395,6 +6397,36 @@ mod tests {
             localize_log_message("Mode: Both", UiLanguage::English),
             "Mode: Both"
         );
+    }
+
+    #[test]
+    fn dashboard_shows_ngrok_startup_status() {
+        let workspace = std::env::temp_dir().join(format!("catdesk-ngrok-status-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut app = AppState::new_for_test(
+            3201, workspace.to_string_lossy().into_owned(), workspace.join("config.toml"),
+        ).unwrap();
+        app.is_returning_user = true;
+        app.workspace_worker = true;
+        app.server_running = true;
+        app.ui_language = UiLanguage::English;
+        let mut terminal = Terminal::new(TestBackend::new(160, 42)).unwrap();
+        for (status, label) in [
+            (TunnelStatus::Starting, "Connecting to ngrok"),
+            (TunnelStatus::Retrying, "Retrying ngrok"),
+            (TunnelStatus::Stopped, "ngrok stopped"),
+        ] {
+            app.tunnel_status = Some(status);
+            terminal.draw(|frame| {
+                draw_ui(
+                    frame, &app, 0, true, &mut None, None, None, false, &HashMap::new(),
+                    &mut UsageAnimationState::default(), None,
+                );
+            }).unwrap();
+            let screen = terminal_buffer_text(&terminal);
+            assert!(screen.contains(label), "{screen}");
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
@@ -10549,7 +10581,7 @@ fn dashboard_topology_lines(
         dashboard_link_label(
             app.tunnel_provider.label(),
             app.tunnel_provider.short_label(),
-            Some(app.tunnel_is_running()),
+            app.tunnel_status.and_then(TunnelStatus::link_status),
             span,
             palette,
         ),
@@ -10690,6 +10722,14 @@ fn draw_ui(
             match app.tunnel_status {
                 Some(TunnelStatus::Starting) => ui_language.text("Connecting to Cloudflare…", "正在連線至 Cloudflare…"),
                 Some(TunnelStatus::Stopped) => ui_language.text("Cloudflare unavailable (see Logs)", "Cloudflare 無法連線（詳見 Logs）"),
+                _ => "--",
+            }.to_string()
+        }
+        (None, _) if !app.local_only && app.tunnel_provider == TunnelProvider::Ngrok => {
+            match app.tunnel_status {
+                Some(TunnelStatus::Starting) => ui_language.text("Connecting to ngrok…", "正在連線至 ngrok…"),
+                Some(TunnelStatus::Retrying) => ui_language.text("Retrying ngrok… (see Logs)", "正在重試 ngrok…（詳見 Logs）"),
+                Some(TunnelStatus::Stopped) => ui_language.text("ngrok stopped (see Logs)", "ngrok 已停止（詳見 Logs）"),
                 _ => "--",
             }.to_string()
         }
